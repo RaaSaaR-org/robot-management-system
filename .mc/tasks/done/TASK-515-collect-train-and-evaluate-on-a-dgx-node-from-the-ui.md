@@ -3,7 +3,7 @@ id: "TASK-515"
 aliases: []
 title: "Collect, train and evaluate on a DGX node from the UI"
 slug: "collect-train-and-evaluate-on-a-dgx-node-from-the-ui"
-status: "review"
+status: "done"
 priority: 2
 owner: "claude"
 projects: []
