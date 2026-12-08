@@ -3,7 +3,7 @@ id: "TASK-514"
 aliases: []
 title: "Datasets stay on the GPU boxes and are browsed, registered and fetched over SSH"
 slug: "datasets-stay-on-the-gpu-boxes-and-are-browsed-registered"
-status: "review"              # backlog | todo | in-progress | review | done | cancelled
+status: "done"              # backlog | todo | in-progress | review | done | cancelled
 priority: 2                   # 1=critical, 2=high, 3=medium, 4=low
 owner: "claude"
 projects: []
