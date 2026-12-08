@@ -3,7 +3,7 @@ id: "TASK-516"
 aliases: []
 title: "The site map and zone editor draw the floor as a blueprint, and drawing a zone is precise"
 slug: "the-site-map-and-zone-editor-draw-the-floor-as-a-blueprint"
-status: "review"              # backlog | todo | in-progress | review | done | cancelled
+status: "done"              # backlog | todo | in-progress | review | done | cancelled
 priority: 3                   # 1=critical, 2=high, 3=medium, 4=low
 owner: "claude"
 projects: []
