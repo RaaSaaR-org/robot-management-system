@@ -368,10 +368,12 @@ either:
 - write to `<name>.tmp/` and rename it when done, or
 - hold a `flock` on `<name>.lock` while writing.
 
-A training job in NeoDEM can name the dataset row as usual. When a worker
-claims it, the claim carries `dataset.nodeLocation` (`{nodeId, path}`,
-resolved by `StorageNodeService.nodeLocalPath`), so a worker on the same DGX
-trains the directory in place (`dgx-runner/`, TASK-515).
+A training job in NeoDEM can name the dataset row as usual. Such a job goes
+only to a worker that claims with that node's id (`nodeId` in
+`POST /api/training/workers/claim`); a worker elsewhere has no copy and never
+gets it. The claim carries `dataset.nodeLocation` (`{nodeId, path}`, resolved
+by `StorageNodeService.nodeLocalPath`), so the worker on the DGX trains the
+directory in place (`dgx-runner/`, TASK-515).
 
 ### Researcher
 
