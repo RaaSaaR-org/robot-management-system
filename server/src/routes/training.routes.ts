@@ -345,7 +345,7 @@ import { parseIntegerParam } from '../utils/pagination.js';
 
 trainingWorkerRoutes.post('/claim', workerAuthMiddleware, async (req: Request, res: Response) => {
   try {
-    const { workerId, device, kinds, features, baseModels } = req.body as {
+    const { workerId, device, kinds, features, baseModels, nodeId } = req.body as {
       workerId?: string;
       device?: string;
       kinds?: string[];
@@ -353,6 +353,11 @@ trainingWorkerRoutes.post('/claim', workerAuthMiddleware, async (req: Request, r
       features?: string[];
       /** Only these architectures (e.g. a DGX node that trains only 'diffusion'). */
       baseModels?: string[];
+      /**
+       * The storage node this worker runs on (TASK-515). Set: only jobs whose
+       * datasets are all on that node. Unset: never a job with a node dataset.
+       */
+      nodeId?: string;
     };
     if (!workerId) {
       return res.status(400).json({ error: 'workerId is required' });
@@ -370,7 +375,8 @@ trainingWorkerRoutes.post('/claim', workerAuthMiddleware, async (req: Request, r
       device,
       claimKinds,
       workerFeatures,
-      Array.isArray(baseModels) && baseModels.length > 0 ? baseModels : undefined
+      Array.isArray(baseModels) && baseModels.length > 0 ? baseModels : undefined,
+      typeof nodeId === 'string' && nodeId.trim() ? nodeId.trim() : undefined
     );
     if (!job) {
       return res.status(204).send();

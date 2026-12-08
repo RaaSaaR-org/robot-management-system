@@ -10,10 +10,17 @@
  *   Enabled by `DGX_RUNNER_HOST` (an ssh host alias with key auth, e.g.
  *   `gpu-node-1`). `DGX_RUNNER_NODE` is the node name inside URIs (defaults to
  *   the host), `DGX_RUNNER_BIN` the runner path on the node.
+ *
+ *   A job runs detached on the node (tmux), so a lost SSH connection is not a
+ *   failed job: `startFollow` starts the same job id again with bounded backoff
+ *   and the runner re-attaches (or replays the result of a job that ended
+ *   meanwhile). ssh runs in its own process group, so a Ctrl-C meant for the
+ *   server does not cut it, and `shutdown()` makes the server stop following
+ *   without reporting anything — the job is still running on the node.
  * @feature training
  */
 
-import { spawn, type ChildProcess } from 'child_process';
+import { spawn as spawnProcess, type ChildProcess, type SpawnOptions } from 'child_process';
 import { createWriteStream } from 'fs';
 import { createInterface } from 'readline';
 
@@ -30,9 +37,36 @@ export interface DgxRunnerEvent {
 }
 
 export interface DgxRunHandle {
-  child: ChildProcess;
-  /** Resolves with the final `result` event (or a synthesized failure). */
+  /** The ssh process of the current attempt (a new one after every re-attach). */
+  readonly child: ChildProcess | null;
+  /**
+   * Resolves with the final `result` event, a synthesized failure once
+   * re-attaching gave up, or `DETACHED` after `stop()` / `shutdown()`.
+   */
   done: Promise<DgxRunnerEvent>;
+  /** Stop following (the job keeps running on the node; cancel it separately). */
+  stop(): void;
+}
+
+/**
+ * `done` of a run the server stopped following — cancelled here, or the server
+ * is shutting down. Not a result: the caller records nothing.
+ */
+export const DETACHED_STATUS = 'detached';
+
+/** Waits between re-attach attempts after a lost connection: ~10 minutes in all. */
+export const DEFAULT_REATTACH_DELAYS_MS = [5_000, 15_000, 30_000, 60_000, 120_000, 180_000, 180_000];
+
+export type SpawnFn = (command: string, args: string[], options: SpawnOptions) => ChildProcess;
+
+/** How one ssh attempt ended. */
+interface AttemptOutcome {
+  result: DgxRunnerEvent | null;
+  /** The runner printed at least one event, i.e. the connection worked. */
+  sawEvent: boolean;
+  /** ssh could not be started at all — retrying cannot help. */
+  spawnError: string | null;
+  detail: string;
 }
 
 /** Quote one argument for the remote POSIX shell ssh hands the command to. */
@@ -66,7 +100,14 @@ export function parseRunnerLine(line: string): DgxRunnerEvent | null {
 }
 
 export class DgxRunnerClient {
-  constructor(private readonly env: NodeJS.ProcessEnv = process.env) {}
+  private shuttingDown = false;
+  private readonly live = new Set<DgxRunHandle>();
+
+  constructor(
+    private readonly env: NodeJS.ProcessEnv = process.env,
+    private readonly spawn: SpawnFn = spawnProcess as SpawnFn,
+    private readonly reattachDelaysMs: readonly number[] = DEFAULT_REATTACH_DELAYS_MS
+  ) {}
 
   get host(): string | undefined {
     return this.env.DGX_RUNNER_HOST || undefined;
@@ -107,9 +148,14 @@ export class DgxRunnerClient {
 
   /**
    * Start (or re-attach to) a job and follow it to the end. `onEvent` sees
-   * every progress line; `done` resolves with the result line. A broken SSH
-   * connection resolves as a failure; the job itself keeps running on the node
-   * (tmux), so a later `start` with the same id re-attaches.
+   * every progress line; `done` resolves with the result line.
+   *
+   * When the connection ends without a result (network drop, sshd restart,
+   * node reboot) the same `start --job <id>` is run again after the
+   * next delay of `reattachDelaysMs`; the runner re-attaches to the running job
+   * or replays the result of one that ended. An attempt that delivered any line
+   * resets the count. Only when every delay is used up does `done` resolve as a
+   * failure. After `stop()` or `shutdown()` it resolves as `DETACHED_STATUS`.
    */
   startFollow(
     kind: DgxJobKind,
@@ -117,16 +163,112 @@ export class DgxRunnerClient {
     args: string[],
     onEvent: (event: DgxRunnerEvent) => void
   ): DgxRunHandle {
-    const child = spawn('ssh', this.sshArgs(['start', kind, '--job', jobId, '--follow', ...args]), {
+    const runnerArgs = ['start', kind, '--job', jobId, '--follow', ...args];
+    let current: ChildProcess | null = null;
+    let timer: NodeJS.Timeout | null = null;
+    let stopped = false;
+    let settled = false;
+    let failures = 0;
+    let resolveDone!: (event: DgxRunnerEvent) => void;
+    const done = new Promise<DgxRunnerEvent>((resolve) => {
+      resolveDone = resolve;
+    });
+
+    const handle: DgxRunHandle = {
+      get child() {
+        return current;
+      },
+      done,
+      stop: () => {
+        if (stopped) return;
+        stopped = true;
+        if (timer) clearTimeout(timer);
+        current?.kill('SIGTERM');
+        finish({ type: 'result', status: DETACHED_STATUS });
+      },
+    };
+    const finish = (event: DgxRunnerEvent) => {
+      if (settled) return;
+      settled = true;
+      this.live.delete(handle);
+      resolveDone(event);
+    };
+    const detachedNow = () => stopped || this.shuttingDown;
+
+    const attempt = () => {
+      timer = null;
+      if (detachedNow()) return finish({ type: 'result', status: DETACHED_STATUS });
+      const run = this.followOnce(runnerArgs, onEvent);
+      current = run.child;
+      void run.outcome.then((outcome) => {
+        if (outcome.result) return finish(outcome.result);
+        if (detachedNow()) return finish({ type: 'result', status: DETACHED_STATUS });
+        if (outcome.spawnError) {
+          return finish({ type: 'result', status: 'failed', error: `ssh spawn error: ${outcome.spawnError}` });
+        }
+        if (outcome.sawEvent) failures = 0;
+        if (failures >= this.reattachDelaysMs.length) {
+          return finish({
+            type: 'result',
+            status: 'failed',
+            error:
+              `Lost the connection to the DGX node and could not re-attach after ${failures} attempts ` +
+              `(${outcome.detail}); the job may still be running there`,
+          });
+        }
+        const delay = this.reattachDelaysMs[failures++];
+        console.warn(
+          `[DgxRunnerClient] ${kind} job ${jobId}: connection ended (${outcome.detail}); ` +
+            `re-attaching in ${Math.round(delay / 1000)} s (attempt ${failures}/${this.reattachDelaysMs.length})`
+        );
+        timer = setTimeout(attempt, delay);
+        timer.unref?.();
+      });
+    };
+
+    this.live.add(handle);
+    attempt();
+    return handle;
+  }
+
+  /**
+   * The server is going down: stop following every job without reporting
+   * anything (they keep running on the node and are re-attached on the next
+   * start), and end the ssh processes, which run in their own process group
+   * and would otherwise outlive the server.
+   */
+  shutdown(): void {
+    this.shuttingDown = true;
+    for (const handle of [...this.live]) handle.stop();
+  }
+
+  /** One ssh call of `rms-dgx start … --follow`, read to its end. */
+  private followOnce(
+    runnerArgs: string[],
+    onEvent: (event: DgxRunnerEvent) => void
+  ): { child: ChildProcess; outcome: Promise<AttemptOutcome> } {
+    // detached: its own process group, so a terminal's Ctrl-C (SIGINT to the
+    // server's foreground group) does not drop the connection before the
+    // server has decided to stop following.
+    const child = this.spawn('ssh', this.sshArgs(runnerArgs), {
       stdio: ['ignore', 'pipe', 'pipe'],
+      detached: true,
     });
     const stderrTail: string[] = [];
     let result: DgxRunnerEvent | null = null;
-    const done = new Promise<DgxRunnerEvent>((resolve) => {
+    let sawEvent = false;
+    const outcome = new Promise<AttemptOutcome>((resolve) => {
+      let ended = false;
+      const end = (o: AttemptOutcome) => {
+        if (ended) return;
+        ended = true;
+        resolve(o);
+      };
       if (child.stdout) {
         createInterface({ input: child.stdout }).on('line', (line) => {
           const event = parseRunnerLine(line);
           if (!event) return;
+          sawEvent = true;
           if (event.type === 'result') result = event;
           try {
             onEvent(event);
@@ -144,21 +286,24 @@ export class DgxRunnerClient {
         });
       }
       child.on('error', (err) =>
-        resolve({ type: 'result', status: 'failed', error: `ssh spawn error: ${err.message}` })
+        end({ result: null, sawEvent, spawnError: err.message, detail: `ssh spawn error: ${err.message}` })
       );
-      child.on('close', (code) => {
-        if (result) return resolve(result);
-        const detail = stderrTail.slice(-3).join(' | ') || `exit ${code ?? '?'}`;
-        resolve({ type: 'result', status: 'failed', error: `DGX runner connection ended: ${detail}` });
-      });
+      child.on('close', (code) =>
+        end({
+          result,
+          sawEvent,
+          spawnError: null,
+          detail: stderrTail.slice(-3).join(' | ') || `ssh exit ${code ?? '?'}`,
+        })
+      );
     });
-    return { child, done };
+    return { child, outcome };
   }
 
   /** Stop a job on the node (tmux session + its rms-* containers). */
   cancel(kind: DgxJobKind, jobId: string): Promise<void> {
     return new Promise((resolve) => {
-      const child = spawn('ssh', this.sshArgs(['cancel', kind, '--job', jobId]), { stdio: 'ignore' });
+      const child = this.spawn('ssh', this.sshArgs(['cancel', kind, '--job', jobId]), { stdio: 'ignore' });
       child.on('close', () => resolve());
       child.on('error', () => resolve());
     });
@@ -167,7 +312,7 @@ export class DgxRunnerClient {
   /** Copy one file from the node (must be under the runner's roots) to `dest`. */
   fetchFile(uri: string, dest: string): Promise<void> {
     return new Promise((resolve, reject) => {
-      const child = spawn('ssh', this.sshArgs(['fetch', uri]), { stdio: ['ignore', 'pipe', 'pipe'] });
+      const child = this.spawn('ssh', this.sshArgs(['fetch', uri]), { stdio: ['ignore', 'pipe', 'pipe'] });
       const out = createWriteStream(dest);
       child.stdout?.pipe(out);
       let err = '';
@@ -187,7 +332,7 @@ export class DgxRunnerClient {
   info(timeoutMs = 20_000): Promise<DgxRunnerEvent | null> {
     if (!this.isConfigured()) return Promise.resolve(null);
     return new Promise((resolve) => {
-      const child = spawn('ssh', this.sshArgs(['info']), { stdio: ['ignore', 'pipe', 'ignore'] });
+      const child = this.spawn('ssh', this.sshArgs(['info']), { stdio: ['ignore', 'pipe', 'ignore'] });
       let out = '';
       const timer = setTimeout(() => child.kill('SIGTERM'), timeoutMs);
       child.stdout?.on('data', (c: Buffer) => {

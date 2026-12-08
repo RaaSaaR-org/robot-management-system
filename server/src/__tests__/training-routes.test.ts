@@ -500,12 +500,12 @@ describe('Training Routes', () => {
   // --------------------------------------------------------------------------
 
   describe('POST /api/training/workers/claim', () => {
-    it('passes the base models a worker names on to the claim', async () => {
+    it('passes the base models and the node a worker names on to the claim', async () => {
       mockTrainingOrchestrator.claimNextPendingJob.mockResolvedValue(null);
 
       const response = await request(app)
         .post('/api/training/workers/claim')
-        .send({ workerId: 'gpu-node-1-dp', device: 'cuda', kinds: ['supervised'], baseModels: ['diffusion'] });
+        .send({ workerId: 'gpu-node-1-dp', device: 'cuda', kinds: ['supervised'], baseModels: ['diffusion'], nodeId: 'gpu-node-1' });
 
       expect(response.status).toBe(204);
       expect(mockTrainingOrchestrator.claimNextPendingJob).toHaveBeenCalledWith(
@@ -513,7 +513,8 @@ describe('Training Routes', () => {
         'cuda',
         ['supervised'],
         [],
-        ['diffusion']
+        ['diffusion'],
+        'gpu-node-1'
       );
     });
 
@@ -556,12 +557,14 @@ describe('Training Routes', () => {
       expect(response.body.job.id).toBe('job-001');
       expect(response.body.dataset.storagePath).toBe('datasets/abc');
       // The fourth argument is the worker's declared features. A worker that
-      // sends none gets an empty list — and therefore no mixture jobs.
+      // sends none gets an empty list — and therefore no mixture jobs. No
+      // nodeId (the sixth) means it never gets a job with a node dataset.
       expect(mockTrainingOrchestrator.claimNextPendingJob).toHaveBeenCalledWith(
         'worker-1',
         'cuda',
         ['supervised'],
         [],
+        undefined,
         undefined
       );
       expect(mockDatasetRepository.findById).toHaveBeenCalledWith('dataset-001');
@@ -599,6 +602,7 @@ describe('Training Routes', () => {
         'cuda',
         ['supervised'],
         ['mixture'],
+        undefined,
         undefined
       );
     });
@@ -640,6 +644,7 @@ describe('Training Routes', () => {
         'mps',
         ['sim_rl'],
         [],
+        undefined,
         undefined
       );
       // sim_rl must not look up a dataset.
@@ -676,6 +681,7 @@ describe('Training Routes', () => {
         'cuda',
         ['supervised', 'reward_model', 'annotate'],
         [],
+        undefined,
         undefined
       );
     });

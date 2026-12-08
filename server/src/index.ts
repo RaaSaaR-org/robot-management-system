@@ -54,6 +54,7 @@ import { bootstrapSuperAdmin } from './database/bootstrapSuperAdmin.js';
 import { assertComplianceKeyUsable } from './security/encryption.js';
 import { huggingFaceImportService } from './services/HuggingFaceImportService.js';
 import { storageNodeService } from './services/StorageNodeService.js';
+import { dgxRunnerClient } from './services/dgx/DgxRunnerClient.js';
 
 const PORT = process.env.PORT || 3001;
 
@@ -273,6 +274,9 @@ async function main() {
   // Graceful shutdown
   const shutdown = async () => {
     logger.info('Shutting down...');
+    // First, so no ssh connection that ends from here on is read as a failed
+    // DGX job: those jobs keep running on the node and are re-attached later.
+    dgxRunnerClient.shutdown();
     processSchedulerService.stop();
     patrolSchedulerService.stop();
     patrolPhotoCleanupJob.stopSchedule();

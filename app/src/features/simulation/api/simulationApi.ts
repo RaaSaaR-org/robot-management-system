@@ -38,6 +38,9 @@ const ENDPOINTS = {
   modelVersions: '/models/versions',
 } as const;
 
+/** The most DGX models the launch modal lists (the server's page-size cap). */
+const DGX_MODEL_PAGE_SIZE = 200;
+
 /** A registered model a DGX scene can evaluate (its weights live on the node). */
 export interface DgxModelOption {
   id: string;
@@ -65,9 +68,15 @@ function stampBackendMode(job: SimJob, mode?: 'mock' | 'real'): SimJob {
 }
 
 export const simulationApi = {
-  /** Registered models whose artifact is stored on a DGX node (`dgx://…`), newest first. */
+  /**
+   * Registered models whose artifact is stored on a DGX node (`dgx://…`),
+   * newest first. The server filters by prefix, so the newest 200 DGX models
+   * come back however many other models the registry holds.
+   */
   async listDgxModels(): Promise<DgxModelOption[]> {
-    const response = await apiClient.get<{ modelVersions: DgxModelOption[] }>(ENDPOINTS.modelVersions);
+    const response = await apiClient.get<{ modelVersions: DgxModelOption[] }>(ENDPOINTS.modelVersions, {
+      params: { artifactUriPrefix: 'dgx://', pageSize: DGX_MODEL_PAGE_SIZE },
+    });
     return (response.data.modelVersions ?? [])
       .filter((m) => typeof m.artifactUri === 'string' && m.artifactUri.startsWith('dgx://'))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));

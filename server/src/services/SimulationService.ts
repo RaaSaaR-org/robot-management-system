@@ -41,7 +41,13 @@ import {
 } from './SimToRealValidationService.js';
 import type { ModelVersion } from '../types/vla.types.js';
 import { MULTI_TENANCY_ENABLED, DEFAULT_TENANT_ID } from '../config/features.js';
-import { dgxRunnerClient, parseDgxUri, type DgxRunnerEvent } from './dgx/DgxRunnerClient.js';
+import {
+  dgxRunnerClient,
+  parseDgxUri,
+  DETACHED_STATUS,
+  type DgxRunHandle,
+  type DgxRunnerEvent,
+} from './dgx/DgxRunnerClient.js';
 import { experimentRepository } from '../repositories/ExperimentRepository.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -175,9 +181,13 @@ const AVAILABLE_ENVIRONMENTS: SimEnvironment[] = [
   {
     id: DGX_ISAAC_ENV_ID,
     name: 'G1 Door Opening (Isaac Sim, DGX)',
+    // The reference scene the DGX runner was built against (dgx-runner/README.md):
+    // the node's own eval_run.py decides success; this text describes the
+    // reference task's rule, and every rollout records the task the runner reports.
     description:
-      'Unitree G1 + Dex3 opens a hinged door in Isaac Sim 6.0 on the DGX node. Closed-loop policy ' +
-      'rollouts from pinned start poses; success = door open at least 75 degrees at the end.',
+      'Unitree G1 + Dex3 opens a hinged door in Isaac Sim 6.0 on the DGX node (the runner\'s reference ' +
+      'task). Closed-loop policy rollouts from pinned start poses; success = door open at least 75 ' +
+      'degrees at the end.',
     backend: 'isaac',
     embodiment: 'g1_dex3',
     runner: 'dgx',
@@ -215,7 +225,8 @@ const G1_WALK_PROFILE: VlaEvalProfile = {
 
 const VLA_EVAL_PROFILES: Record<string, VlaEvalProfile> = {
   // Keyed by environment id, not embodiment: the DGX door task shares the
-  // g1_dex3 embodiment with the MuJoCo pick & place.
+  // g1_dex3 embodiment with the MuJoCo pick & place. `task` is only the
+  // fallback: a DGX rollout records the task the runner reports (RMS_TASK_NAME).
   [DGX_ISAAC_ENV_ID]: { task: 'Open the door', maxSteps: 450 },
   g1: G1_WALK_PROFILE,
   unitree_g1: G1_WALK_PROFILE,
@@ -379,6 +390,8 @@ export class SimulationService extends EventEmitter {
   private jobs: Map<string, SimJob> = new Map();
   private timers: Map<string, ReturnType<typeof setInterval>> = new Map();
   private processes: Map<string, ChildProcess> = new Map();
+  /** DGX runs being followed over SSH (they re-attach on their own after a lost connection). */
+  private dgxRuns: Map<string, DgxRunHandle> = new Map();
 
   private constructor() {
     super();
@@ -614,6 +627,8 @@ export class SimulationService extends EventEmitter {
     }
     // A DGX job keeps running on the node unless it is told to stop.
     if (this.isDgxJob(job)) {
+      this.dgxRuns.get(jobId)?.stop();
+      this.dgxRuns.delete(jobId);
       void dgxRunnerClient.cancel('eval', jobId);
     }
 
@@ -809,9 +824,13 @@ export class SimulationService extends EventEmitter {
         current.updatedAt = new Date();
       }
     );
-    this.processes.set(jobId, handle.child);
+    this.dgxRuns.set(jobId, handle);
     const result = await handle.done;
-    this.processes.delete(jobId);
+    if (this.dgxRuns.get(jobId) === handle) this.dgxRuns.delete(jobId);
+    // Cancelled here, or the server is shutting down: the job is still running
+    // on the node (or was cancelled there) and a restart re-attaches to it, so
+    // nothing is recorded.
+    if (result.status === DETACHED_STATUS) return;
     const current = this.jobs.get(jobId);
     if (!current || current.status !== 'running') return;
     if (result.status !== 'completed') {
@@ -825,10 +844,13 @@ export class SimulationService extends EventEmitter {
     job: SimJob,
     result: DgxRunnerEvent,
     modelVersionId: string,
-    taskPrompt: string,
+    fallbackTask: string,
     startedAt: Date
   ): Promise<void> {
     const metrics = (result.metrics ?? {}) as SimMetrics & Record<string, unknown>;
+    // The task the node's Isaac task code ran (the runner's RMS_TASK_NAME); the
+    // environment's profile only when an older runner reports none.
+    const taskPrompt = typeof result.task === 'string' && result.task.trim() ? result.task.trim() : fallbackTask;
     const frameRows = Array.isArray(result.frames)
       ? (result.frames as Array<{ episode: number; step: number; file: string; path: string }>)
       : [];
@@ -1536,6 +1558,8 @@ export class SimulationService extends EventEmitter {
       proc.kill('SIGTERM');
     }
     this.processes.clear();
+    for (const [, run] of this.dgxRuns) run.stop();
+    this.dgxRuns.clear();
 
     this.jobs.clear();
   }

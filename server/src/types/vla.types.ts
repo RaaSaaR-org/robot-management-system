@@ -767,6 +767,8 @@ export interface ModelVersionQueryParams {
   skillId?: string;
   trainingJobId?: string;
   deploymentStatus?: ModelDeploymentStatus | ModelDeploymentStatus[];
+  /** Only versions whose `artifactUri` starts with this (e.g. `dgx://`). */
+  artifactUriPrefix?: string;
   page?: number;
   pageSize?: number;
 }

@@ -22,6 +22,8 @@ import {
 } from '../repositories/index.js';
 import { getJobQueue, natsClient } from '../messaging/index.js';
 import { trainingJobService } from './TrainingJobService.js';
+import { storageNodeService } from './StorageNodeService.js';
+import { looksLikeNodeStoragePath } from '../storage/nodes/nodeUri.js';
 import { RewardTypes } from '../types/vla.types.js';
 import type {
   TrainingJob,
@@ -163,6 +165,10 @@ export class TrainingOrchestrator extends EventEmitter {
   // empty for anything reported before the last restart.
   private checkpoints: Map<string, { epoch: number; uri: string }[]> = new Map();
   private workers: Map<string, WorkerStatus> = new Map();
+
+  /** Jobs already logged as matching no worker (datasets on an unknown node or several places). */
+  private unroutableLogged = new Set<string>();
+
   private workerCleanupTimer: NodeJS.Timeout | null = null;
   private initialized = false;
 
@@ -357,7 +363,8 @@ export class TrainingOrchestrator extends EventEmitter {
     device?: string,
     kinds: string[] = ['supervised'],
     features: string[] = [],
-    baseModels?: string[]
+    baseModels?: string[],
+    nodeId?: string
   ): Promise<TrainingJob | null> {
     // Pull pending/queued jobs; findAll returns newest-first so we pick
     // the oldest entry (closest to head of FIFO queue).
@@ -393,10 +400,13 @@ export class TrainingOrchestrator extends EventEmitter {
     // only sim_rl jobs: send `features: ['mixture']`. Until a worker does,
     // mixture jobs stay pending — visibly waiting, which an operator can see and
     // act on, rather than quietly half-trained.
+    const members =
+      matching.length > 0
+        ? await trainingJobService.getJobDatasetsForJobs(
+            matching.map((j) => ({ id: j.id, datasetId: j.datasetId ?? null }))
+          )
+        : new Map<string, Array<{ datasetId: string }>>();
     if (!features.includes('mixture') && matching.length > 0) {
-      const members = await trainingJobService.getJobDatasetsForJobs(
-        matching.map((j) => ({ id: j.id, datasetId: j.datasetId ?? null }))
-      );
       const skipped = matching.filter((j) => (members.get(j.id)?.length ?? 0) > 1);
       if (skipped.length > 0) {
         console.log(
@@ -406,6 +416,10 @@ export class TrainingOrchestrator extends EventEmitter {
         const skippedIds = new Set(skipped.map((j) => j.id));
         matching = matching.filter((j) => !skippedIds.has(j.id));
       }
+    }
+
+    if (matching.length > 0) {
+      matching = await this.routeByDatasetNode(matching, members, nodeId);
     }
 
     // Touch the worker registry on every claim poll so idle workers
@@ -426,6 +440,54 @@ export class TrainingOrchestrator extends EventEmitter {
       `[TrainingOrchestrator] Job ${job.id} claimed by worker ${workerId}`
     );
     return started;
+  }
+
+  /**
+   * A dataset that stays on a storage node (`dgx://<node>/…`, TASK-514) can be
+   * trained only on that node: a worker anywhere else has no copy and would
+   * claim the job just to fail it. So node datasets are opt-in, like mixtures:
+   *
+   * - a worker that declares no `nodeId` (every ordinary worker) never gets a
+   *   job with a dataset on a node — its behaviour is otherwise unchanged;
+   * - a worker that declares `nodeId` (the DGX runner's worker sends its node)
+   *   gets only jobs whose every dataset is on that node. It does not fetch
+   *   ordinary datasets, so it gets none of those either.
+   *
+   * A job whose datasets span nodes, mix node and ordinary datasets, or name a
+   * node this server does not know matches no worker and stays pending; that
+   * is logged once per job.
+   */
+  private async routeByDatasetNode(
+    jobs: TrainingJob[],
+    members: Map<string, Array<{ datasetId: string }>>,
+    nodeId: string | undefined
+  ): Promise<TrainingJob[]> {
+    const datasetIdsOf = (job: TrainingJob): string[] => {
+      const listed = members.get(job.id);
+      if (listed && listed.length > 0) return listed.map((m) => m.datasetId);
+      return job.datasetId ? [job.datasetId] : [];
+    };
+    const paths = await datasetRepository.findStoragePaths([...new Set(jobs.flatMap(datasetIdsOf))]);
+    // null = an ordinary dataset, a node id = on that node, '' = a node path this server cannot resolve.
+    const nodeOf = (datasetId: string): string | null => {
+      const storagePath = paths.get(datasetId);
+      if (!looksLikeNodeStoragePath(storagePath)) return null;
+      return storageNodeService.nodeLocalPath(storagePath)?.nodeId ?? '';
+    };
+    const kept: TrainingJob[] = [];
+    for (const job of jobs) {
+      const places = new Set(datasetIdsOf(job).map(nodeOf));
+      const place = places.size === 0 ? null : places.size === 1 ? [...places][0] : '';
+      if (place === '' && !this.unroutableLogged.has(job.id)) {
+        this.unroutableLogged.add(job.id);
+        console.log(
+          `[TrainingOrchestrator] Job ${job.id} stays pending: its datasets are on a storage node this server `
+          + 'does not know, or on more than one place (nodes, or a node and the object store); no worker can train it'
+        );
+      }
+      if (nodeId ? place === nodeId : place === null) kept.push(job);
+    }
+    return kept;
   }
 
   /**

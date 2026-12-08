@@ -171,6 +171,36 @@ function skillPage(skills: Record<string, unknown>[]): Record<string, unknown> {
   };
 }
 
+describe('GET /api/models/versions', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockModelVersionRepository.findAll.mockResolvedValue({
+      data: [domainModel({ artifactUri: 'dgx://gpu-node-1/runs/rms/train/a/final' })],
+      pagination: { page: 1, pageSize: 200, total: 1, totalPages: 1 },
+    });
+  });
+
+  it('lists every version unfiltered by default', async () => {
+    const res = await request(createApp()).get('/api/models/versions');
+    expect(res.status).toBe(200);
+    expect(mockModelVersionRepository.findAll).toHaveBeenCalledWith(undefined);
+  });
+
+  it('filters by artifact URI prefix on the server, not on one page in the client (TASK-515)', async () => {
+    const res = await request(createApp()).get('/api/models/versions?artifactUriPrefix=dgx://&pageSize=500');
+    expect(res.status).toBe(200);
+    expect(res.body.modelVersions).toHaveLength(1);
+    // pageSize is capped at 200.
+    expect(mockModelVersionRepository.findAll).toHaveBeenCalledWith({ artifactUriPrefix: 'dgx://', page: undefined, pageSize: 200 });
+  });
+
+  it('refuses a malformed page size', async () => {
+    const res = await request(createApp()).get('/api/models/versions?pageSize=lots');
+    expect(res.status).toBe(400);
+    expect(mockModelVersionRepository.findAll).not.toHaveBeenCalled();
+  });
+});
+
 describe('POST /api/models/versions', () => {
   beforeEach(() => {
     vi.clearAllMocks();

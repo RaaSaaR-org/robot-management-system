@@ -31,7 +31,7 @@ import { fileURLToPath } from 'url';
 import { v4 as uuidv4 } from 'uuid';
 import { datasetRepository, robotTypeRepository } from '../repositories/index.js';
 import type { CreateDatasetInput, LeRobotInfo, LeRobotStats } from '../types/vla.types.js';
-import { dgxRunnerClient, type DgxRunnerEvent } from './dgx/DgxRunnerClient.js';
+import { dgxRunnerClient, DETACHED_STATUS, type DgxRunHandle, type DgxRunnerEvent } from './dgx/DgxRunnerClient.js';
 
 // ============================================================================
 // PATHS & CONSTANTS
@@ -299,6 +299,8 @@ class CosmosSyntheticService extends EventEmitter {
 
   private jobs = new Map<string, CosmosSyntheticJob>();
   private children = new Map<string, ChildProcess>();
+  /** Isaac-teacher runs followed over SSH (they re-attach on their own after a lost connection). */
+  private dgxRuns = new Map<string, DgxRunHandle>();
 
   static getInstance(): CosmosSyntheticService {
     if (!CosmosSyntheticService.instance) {
@@ -482,6 +484,8 @@ class CosmosSyntheticService extends EventEmitter {
     if (!(CANCELLABLE_STATUSES as readonly string[]).includes(job.status)) return job;
     this.killChild(id);
     if (MODE_CONFIGS[job.mode].remote === 'dgx') {
+      this.dgxRuns.get(id)?.stop();
+      this.dgxRuns.delete(id);
       void dgxRunnerClient.cancel('collect', job.id);
     }
     this.update(job, { status: 'cancelled', phase: 'Cancelled' });
@@ -629,10 +633,11 @@ class CosmosSyntheticService extends EventEmitter {
         this.applyDgxProgress(job, event);
       },
     );
-    this.children.set(job.id, handle.child);
+    this.dgxRuns.set(job.id, handle);
     const result = await handle.done;
-    this.children.delete(job.id);
-    if ((job.status as string) === 'cancelled') return;
+    if (this.dgxRuns.get(job.id) === handle) this.dgxRuns.delete(job.id);
+    // Cancelled here, or the server is shutting down (the run goes on on the node).
+    if ((job.status as string) === 'cancelled' || result.status === DETACHED_STATUS) return;
     if (result.status !== 'completed') {
       return this.fail(job, result.error ? String(result.error) : 'collection failed on the DGX node');
     }
