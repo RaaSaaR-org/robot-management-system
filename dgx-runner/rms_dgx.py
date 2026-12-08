@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import os
 import re
 import shlex
@@ -276,7 +277,19 @@ def set_status(jd: Path, **patch) -> dict:
 
 
 def tmux_alive(name: str) -> bool:
-    return subprocess.run(["tmux", "has-session", "-t", f"={name}"], capture_output=True).returncode == 0
+    try:
+        return subprocess.run(["tmux", "has-session", "-t", f"={name}"], capture_output=True).returncode == 0
+    except OSError:  # no tmux on this box: nothing of ours can be running
+        return False
+
+
+def tmux_sessions(prefix: str) -> list[str]:
+    """Names of the live tmux sessions that start with ``prefix``."""
+    try:
+        out = subprocess.run(["tmux", "list-sessions", "-F", "#{session_name}"], capture_output=True, text=True)
+    except OSError:
+        return []
+    return [n for n in out.stdout.split() if n.startswith(prefix)] if out.returncode == 0 else []
 
 
 def log_line(jd: Path, msg: str) -> None:
@@ -467,15 +480,24 @@ def cmd_start(a) -> int:
     jd = job_dir(a.kind, a.job)
     sess = session_name(a.kind, a.job)
     st = read_json(jd / "status.json")
-    # Re-attach (e.g. after the server restarted): a live job is followed, a finished one
-    # replays its result. Job ids are unique per job, so this never hides a new request.
-    resumable = st and ((st.get("status") not in TERMINAL and tmux_alive(sess)) or st.get("status") == "completed")
+    # Re-attach (the server restarted or its SSH connection dropped and it starts the same
+    # job again): a live job is followed, and one that ended - completed, failed or
+    # cancelled - replays its result instead of running again over its own logs. Job ids
+    # are unique per job, so this never hides a new request.
+    resumable = bool(st) and (st.get("status") in TERMINAL or tmux_alive(sess))
     if resumable:
         return cmd_follow(a) if a.follow else (emit({"type": "started", "job": a.job, "resumed": True}) or 0)
     if gpu_blocked():
         emit({"type": "result", "status": "failed", "error": "GPU block is set on the node"})
         return 2
     if a.kind == "collect":
+        # One Isaac collection per node at a time, whatever the server believes: a server
+        # that lost track of a running one (restart, lost connection) must not start a
+        # second Isaac Sim next to it.
+        busy = [n for n in tmux_sessions("rms-collect-") if n != sess]
+        if busy:
+            return die(f"another collect job is running on {CFG['RMS_NODE']} (tmux session {busy[0]}); "
+                       "wait for it to finish or cancel it")
         n = int(a.episodes)
         if not 1 <= n <= int(CFG["RMS_MAX_EPISODES"]):
             return die(f"episodes must be 1..{CFG['RMS_MAX_EPISODES']}")
@@ -617,25 +639,183 @@ class Api:
             return r.status, (json.loads(raw) if raw else None)
 
 
+# How often the worker looks at a running trainer (tests shorten it).
+POLL_S = 5.0
+# Backoff between attempts at a job's terminal report (/complete, /failed): a reverse tunnel
+# that drops for a few minutes must not lose a trained model. After the last attempt the
+# report is kept on disk (spool_dir) and resent before every later claim.
+TERMINAL_RETRY_S = (2, 5, 10, 30, 60, 120)
+# A kept report the server still has not taken after this long is dropped (and logged).
+SPOOL_MAX_AGE_S = 7 * 24 * 3600
+
+
+def log(msg: str) -> None:
+    """Worker log line. Its stdout is a pipe into `tee` inside tmux; once `tmux kill-session`
+    has closed that, a print raises, and a log line must never be what kills the cleanup."""
+    try:
+        print(f"[worker] {msg}", flush=True)
+    except (OSError, ValueError):
+        pass
+
+
 def gpu_util() -> tuple[int, int]:
-    out = subprocess.run(["nvidia-smi", "--query-gpu=utilization.gpu,memory.used,memory.total",
-                          "--format=csv,noheader,nounits"], capture_output=True, text=True).stdout
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=utilization.gpu,memory.used,memory.total",
+                              "--format=csv,noheader,nounits"], capture_output=True, text=True).stdout
+    except OSError:
+        return 0, 0
     try:
         parts = [x.strip() for x in out.splitlines()[0].split(",")]
         util = int(parts[0])
         mem = int(100 * float(parts[1]) / float(parts[2])) if parts[1].isdigit() and parts[2].isdigit() else 0
         return util, mem
-    except (IndexError, ValueError):
+    except (IndexError, ValueError, ZeroDivisionError):
         return 0, 0
 
 
-def read_csv_tail(p: Path) -> dict | None:
+def read_csv_rows(p: Path) -> list[dict]:
     try:
-        with open(p) as fh:
-            rows = list(csv.DictReader(fh))
-        return rows[-1] if rows else None
-    except OSError:
+        with open(p, newline="") as fh:
+            return list(csv.DictReader(fh))
+    except (OSError, csv.Error):
+        return []
+
+
+def finite(value) -> float | None:
+    """``value`` as a finite float, else None (empty, half-written, NaN or inf)."""
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
         return None
+    return f if math.isfinite(f) else None
+
+
+def parse_train_row(row: dict) -> tuple[int, float, float | None] | None:
+    """(step, loss, lr) of one train_log.csv row; None for a row the trainer is still
+    writing (missing or empty fields) or a non-finite loss, which JSON cannot carry."""
+    try:
+        step = int(row.get("step"))
+    except (TypeError, ValueError):
+        return None
+    loss = finite(row.get("loss"))
+    return None if loss is None else (step, loss, finite(row.get("lr")))
+
+
+def parse_val_row(row: dict) -> float | None:
+    return finite(row.get("val_loss"))
+
+
+def last_parsed(rows: list[dict], parse):
+    """The newest row that parses; a half-written last line falls back to the one before."""
+    for row in reversed(rows):
+        value = parse(row)
+        if value is not None:
+            return value
+    return None
+
+
+def checkpoint_epoch(name: str) -> int | None:
+    """The step of a checkpoint directory (``000500``); None for ``last`` and other links."""
+    return int(name) if name.isdigit() else None
+
+
+def kill_group(proc, grace: float = 60.0) -> None:
+    """Stop a trainer started with ``start_new_session=True``: its whole process group (the
+    trainer and its data-loader workers), SIGTERM first, SIGKILL after ``grace`` seconds."""
+    if proc is None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        proc.poll()
+        return
+    try:
+        proc.wait(grace)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
+
+
+def _die_with_parent() -> None:
+    """preexec_fn (Linux): the trainer gets SIGTERM when the worker dies, even by SIGKILL."""
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+    except Exception:  # noqa: BLE001 - best effort; the worker's own cleanup is the main path
+        pass
+
+
+def spool_dir() -> Path:
+    return runs_root() / "worker" / "undelivered"
+
+
+def post_terminal(api: Api, path: str, body: dict, delays=None, sleep=time.sleep) -> str:
+    """POST a terminal report, retrying network failures with backoff. Returns ``delivered``,
+    ``refused`` (the server answered 4xx; sending it again cannot help) or ``undelivered``."""
+    delays = TERMINAL_RETRY_S if delays is None else delays
+    for attempt in range(len(delays) + 1):
+        try:
+            api.post(path, body)
+            return "delivered"
+        except urllib.error.HTTPError as e:
+            if e.code < 500 and e.code not in (408, 429):
+                log(f"{path} for job {body.get('jobId')} refused: HTTP {e.code}")
+                return "refused"
+            err = f"HTTP {e.code}"
+        except (urllib.error.URLError, OSError, ValueError) as e:  # tunnel down, server restarting
+            err = str(e)
+        if attempt < len(delays):
+            log(f"{path} for job {body.get('jobId')} failed ({err}); retrying in {delays[attempt]} s")
+            sleep(delays[attempt])
+    return "undelivered"
+
+
+def deliver_terminal(api: Api, path: str, body: dict, delays=None, sleep=time.sleep) -> str:
+    """post_terminal, and keep a report that could not be delivered for the next poll."""
+    outcome = post_terminal(api, path, body, delays, sleep)
+    if outcome == "undelivered":
+        d = spool_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        write_json(d / f"{safe_name(str(body.get('jobId')), 80)}.json", {"path": path, "body": body})
+        log(f"could not send {path} for job {body.get('jobId')}; kept in {d} and resent before the next claim")
+    return outcome
+
+
+def flush_spool(api: Api) -> None:
+    """Resend terminal reports an earlier outage kept (one attempt each, oldest first)."""
+    d = spool_dir()
+    if not d.is_dir():
+        return
+    for f in sorted(d.glob("*.json"), key=lambda p: p.stat().st_mtime):
+        if time.time() - f.stat().st_mtime > SPOOL_MAX_AGE_S:
+            log(f"dropping {f}: the server has not taken it for {SPOOL_MAX_AGE_S // 86400} days")
+            f.unlink()
+            continue
+        item = read_json(f)
+        if not isinstance(item, dict) or not isinstance(item.get("body"), dict) or not item.get("path"):
+            f.unlink()
+            continue
+        if post_terminal(api, item["path"], item["body"], delays=()) != "undelivered":
+            log(f"sent the kept {item['path']} for job {item['body'].get('jobId')}")
+            f.unlink()
+        else:
+            return  # still unreachable; try again next poll
+
+
+def report(api: Api, current: dict, path: str, body: dict) -> str:
+    """The job's one terminal report; afterwards the worker owes the server nothing for it."""
+    current["reported"] = True
+    return deliver_terminal(api, path, body)
+
+
+def install_stop_handlers(stop: dict) -> None:
+    """SIGTERM, SIGINT and SIGHUP (``tmux kill-session`` closes the pane) stop the worker
+    cleanly: the trainer is killed and the job reported failed before it exits."""
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, lambda s, f: stop.update(flag=True))
 
 
 def cmd_worker(a) -> int:
@@ -646,35 +826,48 @@ def cmd_worker(a) -> int:
     api = Api(a.server or CFG["RMS_SERVER_URL"], token)
     worker_id = a.worker_id or f"{CFG['RMS_NODE']}-dp"
     device = "cuda (DGX GB10)"
-    print(f"[worker] {worker_id} -> {api.base} (token {'set' if token else 'none'})", flush=True)
+    log(f"{worker_id} on node {CFG['RMS_NODE']} -> {api.base} (token {'set' if token else 'none'})")
     stop = {"flag": False}
-    signal.signal(signal.SIGTERM, lambda s, f: stop.update(flag=True))
-    signal.signal(signal.SIGINT, lambda s, f: stop.update(flag=True))
-    while not stop["flag"]:
-        if gpu_blocked():
-            time.sleep(30)
-            continue
-        try:
-            code, body = api.post("/training/workers/claim", {
-                "workerId": worker_id, "device": device, "kinds": ["supervised"],
-                "baseModels": ["diffusion"]})
-        except (urllib.error.URLError, OSError, ValueError) as e:
-            print(f"[worker] claim failed: {e}", flush=True)
-            time.sleep(15)
-            continue
-        if code == 204 or not body or not body.get("job"):
-            time.sleep(a.poll)
-            continue
-        try:
-            train_job(api, body, worker_id, device, stop)
-        except Exception as e:  # noqa: BLE001
-            print(f"[worker] job crashed: {e}", flush=True)
+    install_stop_handlers(stop)
+    current: dict = {}
+    try:
+        while not stop["flag"]:
+            flush_spool(api)
+            if gpu_blocked():
+                time.sleep(30)
+                continue
             try:
-                api.post("/training/workers/failed", {"jobId": body["job"]["id"], "error": f"worker: {e}"})
-            except Exception:  # noqa: BLE001
-                pass
-        if a.once:
-            break
+                # nodeId: only jobs whose dataset is stored on this node, and no others - the
+                # server routes a node dataset to the worker on that node only.
+                code, body = api.post("/training/workers/claim", {
+                    "workerId": worker_id, "device": device, "kinds": ["supervised"],
+                    "baseModels": ["diffusion"], "nodeId": CFG["RMS_NODE"]})
+            except (urllib.error.URLError, OSError, ValueError) as e:
+                log(f"claim failed: {e}")
+                time.sleep(15)
+                continue
+            if code == 204 or not body or not body.get("job"):
+                time.sleep(a.poll)
+                continue
+            current = {"jid": body["job"]["id"], "proc": None, "reported": False}
+            try:
+                train_job(api, body, worker_id, device, stop, current)
+            except Exception as e:  # noqa: BLE001 - the job fails, the worker lives on
+                log(f"job {current['jid']} crashed: {type(e).__name__}: {e}")
+                if not current["reported"]:
+                    report(api, current, "/training/workers/failed",
+                           {"jobId": current["jid"], "error": f"worker: {type(e).__name__}: {e}"})
+            finally:
+                kill_group(current.get("proc"))
+            if a.once:
+                break
+    finally:
+        # Whatever ends the worker, no trainer keeps running unattended and the job does not
+        # stay `running` on the server.
+        kill_group(current.get("proc"))
+        if current.get("jid") and not current.get("reported"):
+            report(api, current, "/training/workers/failed",
+                   {"jobId": current["jid"], "error": "the node's training worker stopped"})
     return 0
 
 
@@ -690,18 +883,21 @@ def dataset_local_path(ds: dict) -> Path | None:
     return parse_node_uri(ds.get("storagePath") or "")
 
 
-def train_job(api: Api, claim: dict, worker_id: str, device: str, stop: dict) -> None:
+def train_job(api: Api, claim: dict, worker_id: str, device: str, stop: dict, current: dict) -> None:
+    """Train one claimed job. ``current`` carries the trainer process and whether the job's
+    terminal report went out, so the caller can clean up whatever happens in here."""
     job = claim["job"]
     jid = job["id"]
     ds = claim.get("dataset") or {}
     dpath = dataset_local_path(ds)
     if dpath is None or not (dpath / "meta" / "info.json").exists():
-        api.post("/training/workers/failed", {"jobId": jid, "error":
-                 f"dataset is not stored on {CFG['RMS_NODE']} (storagePath {ds.get('storagePath')!r})"})
+        report(api, current, "/training/workers/failed", {"jobId": jid, "error":
+               f"dataset is not stored on {CFG['RMS_NODE']} (storagePath {ds.get('storagePath')!r})"})
         return
     splits = read_json(dpath / "meta" / "splits.json", {}) or {}
     if splits and not splits.get("train"):
-        api.post("/training/workers/failed", {"jobId": jid, "error": "dataset has no episodes in the train split"})
+        report(api, current, "/training/workers/failed",
+               {"jobId": jid, "error": "dataset has no episodes in the train split"})
         return
     hp = job.get("hyperparameters") or {}
     out = runs_root() / "train"
@@ -711,47 +907,59 @@ def train_job(api: Api, claim: dict, worker_id: str, device: str, stop: dict) ->
     total = int(argv[argv.index("--steps") + 1])
     lr = float(argv[argv.index("--lr") + 1])
     log_path = out / f"{tag}.log"
-    print(f"[worker] job {jid}: {total} steps on {dpath}", flush=True)
+    log(f"job {jid}: {total} steps on {dpath}")
     env = dict(os.environ, WANDB_MODE="disabled", HF_HUB_OFFLINE="1", PYTHONUNBUFFERED="1",
                RMS_CACHE=str(data_root() / "cache"))
     t0 = time.time()
     with open(log_path, "w") as fh:
         proc = subprocess.Popen([CFG["RMS_POLICY_PY"], str(Path(CFG["RMS_POLICY_SRC"]) / "train_dp.py"), *argv],
                                 stdout=fh, stderr=subprocess.STDOUT, env=env, start_new_session=True,
-                                cwd=CFG["RMS_POLICY_SRC"])
+                                cwd=CFG["RMS_POLICY_SRC"],
+                                preexec_fn=_die_with_parent if sys.platform.startswith("linux") else None)
+    current["proc"] = proc
+    try:
+        _watch_and_finish(api, jid, proc, log_path, total, lr, t0, worker_id, device, stop, current)
+    finally:
+        kill_group(proc)  # also when anything above raised: never two trainings on one GPU
+
+
+def _watch_and_finish(api, jid, proc, log_path, total, lr, t0, worker_id, device, stop, current) -> None:
     run_dir = None
     seen_ckpt: set[str] = set()
     last_step = -1
     last_hb = 0.0
     cancelled = False
     while proc.poll() is None:
-        time.sleep(5)
+        time.sleep(POLL_S)
         if run_dir is None:
             m = re.search(r"\[run\] (\S+)", log_path.read_text(errors="replace"))
             run_dir = Path(m.group(1)) if m else None
         if run_dir is not None:
-            row = read_csv_tail(run_dir / "train_log.csv")
-            if row and int(row["step"]) != last_step:
-                last_step = int(row["step"])
-                vrow = read_csv_tail(run_dir / "val_log.csv")
+            row = last_parsed(read_csv_rows(run_dir / "train_log.csv"), parse_train_row)
+            if row and row[0] != last_step:
+                last_step, loss, row_lr = row
                 body = {"jobId": jid, "epoch": 0, "step": last_step, "totalSteps": total,
-                        "trainLoss": float(row["loss"]), "learningRate": float(row.get("lr") or lr)}
-                if vrow:
-                    body["valLoss"] = float(vrow["val_loss"])
+                        "trainLoss": loss, "learningRate": row_lr if row_lr is not None else lr}
+                val = last_parsed(read_csv_rows(run_dir / "val_log.csv"), parse_val_row)
+                if val is not None:
+                    body["valLoss"] = val
                 try:
                     _, resp = api.post("/training/workers/progress", body)
                     if resp and resp.get("status") == "cancel":
                         cancelled = True
                 except Exception as e:  # noqa: BLE001
-                    print(f"[worker] progress failed: {e}", flush=True)
-            for c in sorted((run_dir / "checkpoints").glob("*")) if (run_dir / "checkpoints").exists() else []:
-                if c.name not in seen_ckpt and any(c.glob("*train_state.json")):
-                    seen_ckpt.add(c.name)
-                    try:
-                        api.post("/training/workers/checkpoint", {"jobId": jid, "epoch": int(c.name),
-                                                                  "checkpointUri": node_uri(c)})
-                    except Exception as e:  # noqa: BLE001
-                        print(f"[worker] checkpoint report failed: {e}", flush=True)
+                    log(f"progress failed: {e}")
+            ckpts = run_dir / "checkpoints"
+            for c in sorted(ckpts.glob("*")) if ckpts.is_dir() else []:
+                epoch = checkpoint_epoch(c.name)
+                if epoch is None or c.name in seen_ckpt or not any(c.glob("*train_state.json")):
+                    continue
+                seen_ckpt.add(c.name)
+                try:
+                    api.post("/training/workers/checkpoint", {"jobId": jid, "epoch": epoch,
+                                                              "checkpointUri": node_uri(c)})
+                except Exception as e:  # noqa: BLE001
+                    log(f"checkpoint report failed: {e}")
         if time.time() - last_hb > 30:
             last_hb = time.time()
             g, m = gpu_util()
@@ -761,36 +969,41 @@ def train_job(api: Api, claim: dict, worker_id: str, device: str, stop: dict) ->
                 if resp and resp.get("status") == "stop":
                     cancelled = True
             except Exception as e:  # noqa: BLE001
-                print(f"[worker] heartbeat failed: {e}", flush=True)
+                log(f"heartbeat failed: {e}")
         if cancelled or stop["flag"] or gpu_blocked():
-            os.killpg(proc.pid, signal.SIGTERM)
-            try:
-                proc.wait(60)
-            except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
-            if not cancelled:
-                api.post("/training/workers/failed", {"jobId": jid, "error":
-                         "stopped on the node (gpu-block or worker shutdown)"})
-            print(f"[worker] job {jid} stopped (cancelled={cancelled})", flush=True)
+            kill_group(proc)
+            if cancelled:
+                current["reported"] = True  # the server cancelled it; nothing to report back
+            else:
+                report(api, current, "/training/workers/failed", {"jobId": jid, "error":
+                       "stopped on the node (gpu-block or worker shutdown)"})
+            log(f"job {jid} stopped (cancelled={cancelled})")
             return
     final = run_dir / "final" if run_dir else None
     if proc.returncode != 0 or final is None or not (final / "config.json").exists():
         tail = log_path.read_text(errors="replace").strip().splitlines()[-5:]
-        api.post("/training/workers/failed", {"jobId": jid, "error":
-                 f"train_dp.py exit {proc.returncode}: {' | '.join(tail)[-400:]}"})
+        report(api, current, "/training/workers/failed", {"jobId": jid, "error":
+               f"train_dp.py exit {proc.returncode}: {' | '.join(tail)[-400:]}"})
         return
-    row = read_csv_tail(run_dir / "train_log.csv") or {}
-    vrow = read_csv_tail(run_dir / "val_log.csv")
+    row = last_parsed(read_csv_rows(run_dir / "train_log.csv"), parse_train_row)
+    val = last_parsed(read_csv_rows(run_dir / "val_log.csv"), parse_val_row)
     summary = read_json(run_dir / "summary.json", {}) or {}
-    metrics = {"finalLoss": float(row.get("loss", "nan")), "trainingTimeSeconds": round(time.time() - t0, 1),
-               "bestEpoch": int(summary.get("steps") or last_step), "trainer": "diffusion-policy (lerobot)"}
-    if vrow:
-        metrics["validationLoss"] = float(vrow["val_loss"])
-    api.post("/training/workers/progress", {"jobId": jid, "epoch": 0, "step": int(summary.get("steps") or total),
-                                            "totalSteps": total, "trainLoss": metrics["finalLoss"],
-                                            "learningRate": lr})
-    api.post("/training/workers/complete", {"jobId": jid, "artifactUri": node_uri(final), "finalMetrics": metrics})
-    print(f"[worker] job {jid} completed -> {final}", flush=True)
+    steps = int(summary.get("steps") or (row[0] if row else 0) or total)
+    metrics = {"trainingTimeSeconds": round(time.time() - t0, 1), "bestEpoch": steps,
+               "trainer": "diffusion-policy (lerobot)"}
+    if row:
+        metrics["finalLoss"] = row[1]
+    if val is not None:
+        metrics["validationLoss"] = val
+    if row:
+        try:
+            api.post("/training/workers/progress", {"jobId": jid, "epoch": 0, "step": steps, "totalSteps": total,
+                                                    "trainLoss": row[1], "learningRate": lr})
+        except Exception as e:  # noqa: BLE001 - the completion below is what matters
+            log(f"final progress failed: {e}")
+    outcome = report(api, current, "/training/workers/complete",
+                     {"jobId": jid, "artifactUri": node_uri(final), "finalMetrics": metrics})
+    log(f"job {jid} completed -> {final} (report {outcome})")
 
 
 # ---------------------------------------------------------------------------
