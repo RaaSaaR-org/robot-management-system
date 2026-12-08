@@ -28,7 +28,7 @@ export interface GenerateSyntheticModalProps {
   onViewDataset?: (datasetId: string) => void;
 }
 
-const MODE_IDS: SyntheticGeneratorMode[] = ['forward-dynamics', 'neural-trajectory'];
+const MODE_IDS: SyntheticGeneratorMode[] = ['forward-dynamics', 'neural-trajectory', 'isaac-teacher'];
 
 /** Static per-mode UI copy + fallbacks for servers without `config.modes`. */
 interface ModeUi {
@@ -43,6 +43,8 @@ interface ModeUi {
   fallback: Pick<SyntheticModeInfo, 'embodiment' | 'maxEpisodes' | 'requiresToken' | 'available'>;
   estimate: (episodes: number) => string;
   estimateNote: string;
+  /** The generator takes no task prompt (a scripted teacher runs one fixed task). */
+  promptless?: boolean;
 }
 
 const fmtSeconds = (s: number) => (s >= 60 ? `${Math.round(s / 60)}m` : `${s}s`);
@@ -87,6 +89,20 @@ const MODE_UI: Record<SyntheticGeneratorMode, ModeUi> = {
     },
     estimate: (n) => `~${fmtSeconds(Math.max(2, n * 2))}–${fmtSeconds(n * 5)}`,
     estimateNote: 'locally (mock backend, no GPU)',
+  },
+  'isaac-teacher': {
+    title: 'Isaac Sim teacher',
+    subtitle: 'DGX node · Unitree G1',
+    model: 'Isaac Sim 6.0 on the DGX node',
+    method:
+      'Simulated demonstrations · a scripted teacher performs the node’s task with domain randomization; ' +
+      'the LeRobot v3.0 dataset stays on the node.',
+    placeholder: '',
+    presets: [],
+    fallback: { embodiment: 'Unitree_G1_Dex3', maxEpisodes: 20, requiresToken: false, available: false },
+    estimate: (n) => `~${fmtSeconds(240 + n * 120)}–${fmtSeconds(300 + n * 300)}`,
+    estimateNote: 'on the DGX GPU (shared)',
+    promptless: true,
   },
 };
 
@@ -355,6 +371,7 @@ function ConfigureView({
         </div>
       </FormField>
 
+      {!selectedUi.promptless && (<>
       <FormField label="Task description" aside="Optional" hint="Conditions the generated motion. Leave empty to cycle the default pick / place / reach prompts.">
         <Textarea value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder={selectedUi.placeholder} rows={2} maxLength={2000} />
       </FormField>
@@ -368,6 +385,7 @@ function ConfigureView({
           );
         })}
       </div>
+      </>)}
 
       {!configLoading && !selected.available && (
         <Notice tone="error" testId="synthetic-not-installed">
@@ -377,7 +395,13 @@ function ConfigureView({
           </p>
           <AdminHint className="mt-1" data-testid="synthetic-admin-hint">
             The server did not find the generator at{' '}
-            <AdminCode>{mode === 'forward-dynamics' ? 'server/curation/cosmos3_synth.py' : 'server/curation/neural_traj/'}</AdminCode>.
+            <AdminCode>
+              {mode === 'forward-dynamics'
+                ? 'server/curation/cosmos3_synth.py'
+                : mode === 'isaac-teacher'
+                  ? 'DGX_RUNNER_HOST (no DGX node configured)'
+                  : 'server/curation/neural_traj/'}
+            </AdminCode>.
           </AdminHint>
         </Notice>
       )}

@@ -45,6 +45,8 @@ export interface SimEpisodeData {
   endedAt: Date;
   durationMs: number;
   success: boolean;
+  /** Why a failed rollout failed (the evaluator's failure mode), shown as its error. */
+  errorType?: string | null;
   metadata: Record<string, unknown>;
 }
 
@@ -165,6 +167,7 @@ export class ExperimentRepository {
             endedAt: r.endedAt,
             durationMs: r.durationMs,
             success: r.success,
+            errorType: r.success ? null : (r.errorType ?? null),
             metadata: JSON.stringify(r.metadata),
           },
           select: { id: true },

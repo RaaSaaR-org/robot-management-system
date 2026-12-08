@@ -51,6 +51,8 @@ const {
   },
 }));
 
+import { storageNodeService } from '../services/StorageNodeService.js';
+import { parseStorageNodes } from '../storage/nodes/nodeConfig.js';
 vi.mock('../services/TrainingJobService.js', () => ({
   trainingJobService: mockTrainingJobService,
 }));
@@ -498,6 +500,46 @@ describe('Training Routes', () => {
   // --------------------------------------------------------------------------
 
   describe('POST /api/training/workers/claim', () => {
+    it('passes the base models a worker names on to the claim', async () => {
+      mockTrainingOrchestrator.claimNextPendingJob.mockResolvedValue(null);
+
+      const response = await request(app)
+        .post('/api/training/workers/claim')
+        .send({ workerId: 'gpu-node-1-dp', device: 'cuda', kinds: ['supervised'], baseModels: ['diffusion'] });
+
+      expect(response.status).toBe(204);
+      expect(mockTrainingOrchestrator.claimNextPendingJob).toHaveBeenCalledWith(
+        'gpu-node-1-dp',
+        'cuda',
+        ['supervised'],
+        [],
+        ['diffusion']
+      );
+    });
+
+    it('gives a dataset on a storage node its directory on that node', async () => {
+      storageNodeService.configure({
+        nodes: parseStorageNodes({ nodes: [{ id: 'gpu-node-1', label: 'DGX', ssh: 'gpu-node-1', roots: { datasets: '/home/robot/datasets' } }] }).nodes,
+        errors: [],
+        source: 'test',
+      });
+      mockTrainingOrchestrator.claimNextPendingJob.mockResolvedValue(MOCK_JOB);
+      mockDatasetRepository.findById.mockResolvedValue({
+        id: 'dataset-001',
+        storagePath: 'dgx://gpu-node-1/datasets/lab/door_v1',
+        lerobotVersion: 'v3.0',
+      });
+
+      const response = await request(app)
+        .post('/api/training/workers/claim')
+        .send({ workerId: 'gpu-node-1-dp', device: 'cuda', baseModels: ['diffusion'] });
+
+      storageNodeService.configure({ nodes: [], errors: [], source: null });
+      expect(response.status).toBe(200);
+      expect(response.body.dataset.storagePath).toBe('dgx://gpu-node-1/datasets/lab/door_v1');
+      expect(response.body.dataset.nodeLocation).toEqual({ nodeId: 'gpu-node-1', path: '/home/robot/datasets/lab/door_v1' });
+    });
+
     it('claims a job and includes dataset reference', async () => {
       mockTrainingOrchestrator.claimNextPendingJob.mockResolvedValue(MOCK_JOB);
       mockDatasetRepository.findById.mockResolvedValue({
@@ -519,7 +561,8 @@ describe('Training Routes', () => {
         'worker-1',
         'cuda',
         ['supervised'],
-        []
+        [],
+        undefined
       );
       expect(mockDatasetRepository.findById).toHaveBeenCalledWith('dataset-001');
     });
@@ -546,8 +589,8 @@ describe('Training Routes', () => {
 
       expect(response.status).toBe(200);
       expect(response.body.datasets).toEqual([
-        { id: 'dataset-001', storagePath: 'datasets/dataset-001', lerobotVersion: 'v2.1', weight: 3, position: 0 },
-        { id: 'dataset-002', storagePath: 'datasets/dataset-002', lerobotVersion: 'v2.1', weight: 1, position: 1 },
+        { id: 'dataset-001', storagePath: 'datasets/dataset-001', lerobotVersion: 'v2.1', nodeLocation: null, weight: 3, position: 0 },
+        { id: 'dataset-002', storagePath: 'datasets/dataset-002', lerobotVersion: 'v2.1', nodeLocation: null, weight: 1, position: 1 },
       ]);
       // …and `dataset` is untouched, so an old worker sees what it always saw.
       expect(response.body.dataset.id).toBe('dataset-001');
@@ -555,7 +598,8 @@ describe('Training Routes', () => {
         'worker-1',
         'cuda',
         ['supervised'],
-        ['mixture']
+        ['mixture'],
+        undefined
       );
     });
 
@@ -595,7 +639,8 @@ describe('Training Routes', () => {
         'sim-worker',
         'mps',
         ['sim_rl'],
-        []
+        [],
+        undefined
       );
       // sim_rl must not look up a dataset.
       expect(mockDatasetRepository.findById).not.toHaveBeenCalled();
@@ -630,7 +675,8 @@ describe('Training Routes', () => {
         'worker-1',
         'cuda',
         ['supervised', 'reward_model', 'annotate'],
-        []
+        [],
+        undefined
       );
     });
 

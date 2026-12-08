@@ -14,6 +14,12 @@ export interface SimMetrics {
   collisionCount: number;
   avgEpisodeDuration: number;
   simToRealGap?: number;
+  /** Step cap per rollout when the evaluator reports it (DGX runs); else 200. */
+  maxSteps?: number;
+  /** DGX door task: mean door angle at rollout end. */
+  meanFinalDoorAngleDeg?: number | null;
+  /** Rollouts that ended in a simulator error rather than a policy outcome. */
+  simErrors?: number;
 }
 
 export interface SimFrame {

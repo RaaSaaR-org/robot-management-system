@@ -7,9 +7,9 @@
 import { useEffect, useMemo, useState } from 'react';
 import { FormField, FormModal, InfoIcon, Input, Select, StatusTag, toast } from '@/shared/components/ui';
 import { getErrorMessage } from '@/shared/utils';
-import { simulationApi } from '../api/simulationApi';
+import { simulationApi, type DgxModelOption } from '../api/simulationApi';
 import type { SimJob, SimScene } from '../types';
-import { GLOSSARY, backendLabel, formatSeconds } from './simFormat';
+import { GLOSSARY, backendLabel, formatSeconds, isDgxScene } from './simFormat';
 
 export interface LaunchRunModalProps {
   isOpen: boolean;
@@ -22,6 +22,9 @@ export interface LaunchRunModalProps {
 
 /** ~35 s per episode for MuJoCo + remote VLA inference (observed baseline). */
 const SECONDS_PER_EPISODE = 35;
+/** Isaac Sim on the shared DGX GPU: ~4 min Kit start, then ~3-5 min per rollout. */
+const DGX_SECONDS_PER_EPISODE = 240;
+const DGX_STARTUP_SECONDS = 240;
 
 const label = (text: string, info: string) => (
   <span className="inline-flex items-center gap-1.5">
@@ -46,12 +49,33 @@ export function LaunchRunModal({ isOpen, onClose, scenes, initialSceneId, onStar
 
   const scene = useMemo(() => scenes.find((s) => s.id === sceneId), [scenes, sceneId]);
   const count = Number(rollouts);
+  const dgx = isDgxScene(scene);
+  const [dgxModels, setDgxModels] = useState<DgxModelOption[] | null>(null);
+
+  // A DGX scene evaluates a registered model whose checkpoint is on the node,
+  // so the model is picked from the registry instead of typed as a label.
+  useEffect(() => {
+    if (!isOpen || !dgx) return;
+    let alive = true;
+    simulationApi
+      .listDgxModels()
+      .then((models) => {
+        if (!alive) return;
+        setDgxModels(models);
+        setModelId((current) => (models.some((m) => m.id === current) ? current : models[0]?.id ?? ''));
+      })
+      .catch(() => alive && setDgxModels([]));
+    return () => {
+      alive = false;
+    };
+  }, [isOpen, dgx]);
+  const maxRollouts = dgx ? 50 : 100;
 
   const submit = async () => {
     const next: typeof errors = {};
-    if (!modelId.trim()) next.modelId = 'Give the run a model label.';
+    if (!modelId.trim()) next.modelId = dgx ? 'Choose a model trained on the DGX node.' : 'Give the run a model label.';
     if (!scene) next.sceneId = 'Choose a scene.';
-    if (!Number.isInteger(count) || count < 1 || count > 100) next.rollouts = 'Between 1 and 100.';
+    if (!Number.isInteger(count) || count < 1 || count > maxRollouts) next.rollouts = `Between 1 and ${maxRollouts}.`;
     setErrors(next);
     if (Object.keys(next).length > 0 || !scene) return;
     setSaving(true);
@@ -59,7 +83,8 @@ export function LaunchRunModal({ isOpen, onClose, scenes, initialSceneId, onStar
     try {
       // Scene-based submit: backend and embodiment are resolved server-side.
       const job = await simulationApi.submitJob({ modelId: modelId.trim(), sceneId: scene.id, rolloutCount: count });
-      toast.success('Sim run started', { description: `${modelId.trim()} on ${scene.name}` });
+      const shown = dgx ? dgxModels?.find((m) => m.id === modelId)?.version ?? modelId : modelId.trim();
+      toast.success('Sim run started', { description: `${shown} on ${scene.name}` });
       setModelId('');
       onStarted(job);
       onClose();
@@ -97,15 +122,37 @@ export function LaunchRunModal({ isOpen, onClose, scenes, initialSceneId, onStar
           <span>{scene.source === 'twin' ? 'Scanned room' : 'Built-in scene'} · {scene.embodimentTag}</span>
         </div>
       )}
-      <FormField label={label('Model label', GLOSSARY.modelId)} required error={errors.modelId} hint="The VLA server loads the model set in VLA_MODEL_PATH.">
-        <Input value={modelId} onChange={(e) => setModelId(e.target.value)} placeholder="e.g. smolvla-so101-v2" />
-      </FormField>
+      {dgx ? (
+        <FormField
+          label={label('Model', 'A registered model whose checkpoint is stored on the DGX node — the ones its training worker produced.')}
+          required
+          error={errors.modelId}
+          hint={dgxModels && dgxModels.length === 0 ? 'No model is stored on the DGX node yet. Train one on a dataset stored there first.' : 'The checkpoint is loaded on the DGX node; nothing is copied.'}
+        >
+          <Select
+            placeholder={dgxModels === null ? 'Loading models…' : 'Choose a model…'}
+            value={modelId}
+            onChange={(e) => setModelId(e.target.value)}
+            options={(dgxModels ?? []).map((m) => ({ value: m.id, label: `${m.name || m.version} · ${m.createdAt.slice(0, 16).replace('T', ' ')}` }))}
+          />
+        </FormField>
+      ) : (
+        <FormField label={label('Model label', GLOSSARY.modelId)} required error={errors.modelId} hint="The VLA server loads the model set in VLA_MODEL_PATH.">
+          <Input value={modelId} onChange={(e) => setModelId(e.target.value)} placeholder="e.g. smolvla-so101-v2" />
+        </FormField>
+      )}
       <FormField
         label={label('Rollouts', GLOSSARY.rolloutCount)}
         error={errors.rollouts}
-        hint={count >= 1 ? `About ${formatSeconds(count * SECONDS_PER_EPISODE)} at ${SECONDS_PER_EPISODE} s per episode. Progress keeps running if you leave.` : undefined}
+        hint={
+          count >= 1
+            ? dgx
+              ? `About ${formatSeconds(DGX_STARTUP_SECONDS + count * DGX_SECONDS_PER_EPISODE)} on the shared DGX GPU (Isaac Sim start + ~4 min per rollout). Progress keeps running if you leave.`
+              : `About ${formatSeconds(count * SECONDS_PER_EPISODE)} at ${SECONDS_PER_EPISODE} s per episode. Progress keeps running if you leave.`
+            : undefined
+        }
       >
-        <Input type="number" min={1} max={100} value={rollouts} onChange={(e) => setRollouts(e.target.value)} />
+        <Input type="number" min={1} max={maxRollouts} value={rollouts} onChange={(e) => setRollouts(e.target.value)} />
       </FormField>
     </FormModal>
   );

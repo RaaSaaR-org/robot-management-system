@@ -31,6 +31,7 @@ import { fileURLToPath } from 'url';
 import { v4 as uuidv4 } from 'uuid';
 import { datasetRepository, robotTypeRepository } from '../repositories/index.js';
 import type { CreateDatasetInput, LeRobotInfo, LeRobotStats } from '../types/vla.types.js';
+import { dgxRunnerClient, type DgxRunnerEvent } from './dgx/DgxRunnerClient.js';
 
 // ============================================================================
 // PATHS & CONSTANTS
@@ -71,7 +72,10 @@ const TAIL_BUFFER = 60;
 // GENERATOR MODES
 // ============================================================================
 
-export type SyntheticGeneratorMode = 'forward-dynamics' | 'neural-trajectory';
+export type SyntheticGeneratorMode = 'forward-dynamics' | 'neural-trajectory' | 'isaac-teacher';
+
+/** Isaac-teacher mode: episodes recorded by a scripted teacher in Isaac Sim on a DGX node. */
+const ISAAC_MAX_EPISODES = 20;
 
 export interface SyntheticModeConfig {
   id: SyntheticGeneratorMode;
@@ -98,6 +102,11 @@ export interface SyntheticModeConfig {
   requiresToken: boolean;
   /** Fallback `_generator` tag when the produced info.json lacks one. */
   generatorTag: string;
+  /**
+   * 'dgx' = runs on the DGX node through the runner (`DgxRunnerClient`); the
+   * dataset stays on the node and `entry`/`checkPath` are unused.
+   */
+  remote?: 'dgx';
   /** Seed values for the find-or-create RobotType row of this embodiment. */
   robotType: {
     manufacturer: string;
@@ -149,6 +158,26 @@ export const MODE_CONFIGS: Record<SyntheticGeneratorMode, SyntheticModeConfig> =
       defaultCamera: 'cam_right_high',
     },
   },
+  'isaac-teacher': {
+    id: 'isaac-teacher',
+    label: 'Isaac Sim teacher (DGX, Unitree G1)',
+    entry: [],
+    checkPath: '',
+    datasetSubdir: '',
+    maxEpisodes: ISAAC_MAX_EPISODES,
+    embodiment: NEURAL_EMBODIMENT,
+    robotTypeName: 'Unitree G1 + Dex3',
+    requiresToken: false,
+    generatorTag: 'Scripted teacher in Isaac Sim 6.0 (DGX node)',
+    remote: 'dgx',
+    robotType: {
+      manufacturer: 'Unitree',
+      model: 'G1 EDU (29 DoF) + Dex3-1 hands',
+      actionDim: 28,
+      proprioceptionDim: 28,
+      defaultCamera: 'head',
+    },
+  }
 };
 
 /** Backend for neural-trajectory generation (`mock` today, `wsl` post-spike). */
@@ -337,11 +366,16 @@ class CosmosSyntheticService extends EventEmitter {
         label: cfg.label,
         embodiment: cfg.embodiment,
         maxEpisodes: cfg.maxEpisodes,
-        available: existsSync(cfg.checkPath),
+        available: this.modeAvailable(cfg),
         requiresToken: cfg.requiresToken,
         hasToken,
       })),
     };
+  }
+
+  /** A local generator is installed; a DGX one is configured on this server. */
+  private modeAvailable(cfg: SyntheticModeConfig): boolean {
+    return cfg.remote === 'dgx' ? dgxRunnerClient.isConfigured() : existsSync(cfg.checkPath);
   }
 
   getJob(id: string): CosmosSyntheticJob | undefined {
@@ -379,11 +413,16 @@ class CosmosSyntheticService extends EventEmitter {
     if (!cfg) {
       throw new ServiceError(
         'invalid',
-        `unknown generator mode '${String(input.mode)}' (expected 'forward-dynamics' or 'neural-trajectory')`,
+        `unknown generator mode '${String(input.mode)}' (expected ${Object.keys(MODE_CONFIGS).map((m) => `'${m}'`).join(', ')})`,
       );
     }
-    if (!existsSync(cfg.checkPath)) {
-      throw new ServiceError('unavailable', `${cfg.label} generator not found on the server`);
+    if (!this.modeAvailable(cfg)) {
+      throw new ServiceError(
+        'unavailable',
+        cfg.remote === 'dgx'
+          ? `${cfg.label}: no DGX node configured on the server (DGX_RUNNER_HOST)`
+          : `${cfg.label} generator not found on the server`,
+      );
     }
     const episodes = Math.floor(input.episodes);
     if (!Number.isFinite(episodes) || episodes < 1 || episodes > cfg.maxEpisodes) {
@@ -442,6 +481,9 @@ class CosmosSyntheticService extends EventEmitter {
     // Terminal jobs and the (fast, non-cancellable) registering phase are no-ops.
     if (!(CANCELLABLE_STATUSES as readonly string[]).includes(job.status)) return job;
     this.killChild(id);
+    if (MODE_CONFIGS[job.mode].remote === 'dgx') {
+      void dgxRunnerClient.cancel('collect', job.id);
+    }
     this.update(job, { status: 'cancelled', phase: 'Cancelled' });
     // Best-effort: drop the partial output dir once the child is gone.
     setTimeout(() => {
@@ -488,6 +530,7 @@ class CosmosSyntheticService extends EventEmitter {
 
   private async run(job: CosmosSyntheticJob): Promise<void> {
     const cfg = MODE_CONFIGS[job.mode];
+    if (cfg.remote === 'dgx') return this.runOnDgx(job);
     const token = this.resolveToken();
     const jobDir = path.join(this.outRoot, job.id);
     this.update(job, {
@@ -562,6 +605,68 @@ class CosmosSyntheticService extends EventEmitter {
       datasetName: dataset.name,
       completedAt: new Date().toISOString(),
     });
+  }
+
+  /**
+   * Isaac-teacher mode: the DGX runner records the episodes in Isaac Sim and
+   * converts them to LeRobot v3.0 on the node; the dataset is registered here
+   * with its node URI as `storagePath` and never copied off the node.
+   */
+  private async runOnDgx(job: CosmosSyntheticJob): Promise<void> {
+    this.update(job, {
+      status: 'generating',
+      phase: 'Starting Isaac Sim on the DGX node',
+      progress: 1,
+      startedAt: new Date().toISOString(),
+    });
+    const name = isaacDatasetName(job);
+    const handle = dgxRunnerClient.startFollow(
+      'collect',
+      job.id,
+      ['--episodes', String(job.episodes), '--name', name],
+      (event) => {
+        if ((job.status as string) === 'cancelled' || event.type !== 'progress') return;
+        this.applyDgxProgress(job, event);
+      },
+    );
+    this.children.set(job.id, handle.child);
+    const result = await handle.done;
+    this.children.delete(job.id);
+    if ((job.status as string) === 'cancelled') return;
+    if (result.status !== 'completed') {
+      return this.fail(job, result.error ? String(result.error) : 'collection failed on the DGX node');
+    }
+    this.update(job, { status: 'registering', phase: 'Registering dataset', progress: 96 });
+    const dataset = await this.registerDatasetFromMeta(
+      job,
+      (result.info ?? {}) as Record<string, unknown> & Partial<LeRobotInfo>,
+      toStatsJson(result.stats),
+      String(result.datasetUri),
+      {
+        name,
+        description: isaacDatasetDescription(result),
+        lerobotVersion: 'v3.0',
+      },
+    );
+    this.update(job, {
+      status: 'completed',
+      phase: 'Completed',
+      progress: 100,
+      generatedCount: Number(result.succeeded ?? job.generatedCount),
+      datasetId: dataset.id,
+      datasetName: dataset.name,
+      completedAt: new Date().toISOString(),
+    });
+  }
+
+  private applyDgxProgress(job: CosmosSyntheticJob, event: DgxRunnerEvent): void {
+    const status = event.status === 'converting' ? 'converting' : 'generating';
+    const patch: Partial<CosmosSyntheticJob> = { status };
+    if (typeof event.phase === 'string') patch.phase = event.phase;
+    if (typeof event.progress === 'number') patch.progress = Math.min(95, event.progress);
+    if (typeof event.succeeded === 'number') patch.generatedCount = event.succeeded;
+    this.update(job, patch);
+    if (typeof event.phase === 'string') this.appendLog(job, event.phase);
   }
 
   /**
@@ -648,6 +753,21 @@ class CosmosSyntheticService extends EventEmitter {
       /* stats optional */
     }
 
+    return this.registerDatasetFromMeta(
+      job,
+      info,
+      statsJson,
+      datasetDir.endsWith('/') ? datasetDir : `${datasetDir}/`,
+    );
+  }
+
+  private async registerDatasetFromMeta(
+    job: CosmosSyntheticJob,
+    info: Record<string, unknown> & Partial<LeRobotInfo>,
+    statsJson: LeRobotStats,
+    storagePath: string,
+    overrides: { name?: string; description?: string; lerobotVersion?: string } = {},
+  ) {
     // Validate the generated metadata rather than silently registering a broken
     // `ready` dataset (0 frames / no features) on shape drift — fail the job.
     const fps = Number(info.fps);
@@ -671,11 +791,11 @@ class CosmosSyntheticService extends EventEmitter {
     };
 
     const input: CreateDatasetInput = {
-      name: this.datasetName(job),
-      description: this.datasetDescription(job, totalEpisodes),
+      name: overrides.name ?? this.datasetName(job),
+      description: overrides.description ?? this.datasetDescription(job, totalEpisodes),
       robotTypeId: robotType.id,
-      storagePath: datasetDir.endsWith('/') ? datasetDir : `${datasetDir}/`,
-      lerobotVersion: info.codebase_version ?? 'v2.1',
+      storagePath,
+      lerobotVersion: info.codebase_version ?? overrides.lerobotVersion ?? 'v2.1',
       fps,
       totalFrames,
       totalDuration: fps > 0 ? Number((totalFrames / fps).toFixed(3)) : 0,
@@ -756,6 +876,32 @@ class CosmosSyntheticService extends EventEmitter {
   private fail(job: CosmosSyntheticJob, error: string): void {
     this.update(job, { status: 'failed', phase: 'Failed', error });
   }
+}
+
+/** `<task>-<date>-<time>-<N>ep`, safe as one path component on the node. */
+export function isaacDatasetName(job: Pick<CosmosSyntheticJob, 'createdAt' | 'episodes'>): string {
+  const stamp = job.createdAt.slice(0, 16).replace(/[-:]/g, '').replace('T', '-');
+  return `isaac-g1-sim-${stamp}-${job.episodes}ep`;
+}
+
+function isaacDatasetDescription(result: DgxRunnerEvent): string {
+  const task = typeof result.task === 'string' ? result.task : 'scripted task';
+  const ok = Number(result.succeeded ?? 0);
+  const total = Number(result.generated ?? ok);
+  const node = typeof result.node === 'string' ? result.node : 'the DGX node';
+  return (
+    `Simulated demonstrations "${task}" — Unitree G1 + Dex3 driven by a scripted teacher ` +
+    `in Isaac Sim with domain randomization. ${ok} of ${total} recorded episodes succeeded ` +
+    `and are in the dataset (failed ones are filtered). Stored on ${node}; never leaves the node.`
+  );
+}
+
+function toStatsJson(raw: unknown): LeRobotStats {
+  const stats = (raw ?? {}) as Record<string, unknown>;
+  return {
+    observation: stats['observation.state'],
+    action: stats['action'],
+  } as LeRobotStats;
 }
 
 /** Error carrying a machine-readable code so routes can pick the HTTP status. */

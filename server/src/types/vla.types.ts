@@ -20,7 +20,7 @@ import type { TrainingJobDatasetRef } from './mixture.types.js';
 
 // Base VLA models for training. `groot_n1_7` is the LeRobot-native GR00T N1.7
 // trainer path (lerobot[groot], TASK-179).
-export const BaseModels = ['pi0', 'pi0_6', 'openvla', 'groot', 'groot_n1_7', 'smolvla'] as const;
+export const BaseModels = ['pi0', 'pi0_6', 'openvla', 'groot', 'groot_n1_7', 'smolvla', 'diffusion'] as const;
 export type BaseModel = (typeof BaseModels)[number];
 
 // Reward models available via the unified lerobot.rewards API (TASK-179)

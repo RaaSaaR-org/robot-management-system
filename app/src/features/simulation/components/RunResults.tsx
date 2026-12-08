@@ -75,15 +75,19 @@ export function RunResults({ job, scenes, onClose }: RunResultsProps) {
                 tone={successTone(m.successRate)}
                 hint={extended?.successfulEpisodes !== undefined ? `${extended.successfulEpisodes} of ${extended.totalEpisodes ?? job.rolloutCount} episodes` : `${job.rolloutCount} rollouts`}
               />
-              <StatTile label="Avg steps" value={m.avgStepsToCompletion.toFixed(0)} unit="/ 200" />
-              <StatTile label="Collisions" value={m.collisionCount} tone={m.collisionCount > 3 ? 'warning' : undefined} />
+              <StatTile label="Avg steps" value={m.avgStepsToCompletion.toFixed(0)} unit={`/ ${m.maxSteps ?? 200}`} />
+              {typeof m.meanFinalDoorAngleDeg === 'number' ? (
+                <StatTile label="Door angle at end" value={m.meanFinalDoorAngleDeg.toFixed(0)} unit="° avg" hint="Success needs at least 75°" />
+              ) : (
+                <StatTile label="Collisions" value={m.collisionCount} tone={m.collisionCount > 3 ? 'warning' : undefined} />
+              )}
               <StatTile label="Avg duration" value={formatSeconds(m.avgEpisodeDuration)} />
             </StatRow>
             <div className="flex items-start gap-3 rounded-control bg-inset px-4 py-3">
               <StatusTag tone={successTone(m.successRate)}>{successInterpretation(m.successRate).label}</StatusTag>
               <p className="text-sm text-ink-secondary">
                 {successInterpretation(m.successRate).detail}
-                {m.avgStepsToCompletion >= 200 && m.successRate < 1 && ' Average steps sit at the 200-step cap: most episodes timed out.'}
+                {m.avgStepsToCompletion >= (m.maxSteps ?? 200) && m.successRate < 1 && ` Average steps sit at the ${m.maxSteps ?? 200}-step cap: most episodes timed out.`}
               </p>
             </div>
           </>

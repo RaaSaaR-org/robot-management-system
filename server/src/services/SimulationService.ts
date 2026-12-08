@@ -41,6 +41,8 @@ import {
 } from './SimToRealValidationService.js';
 import type { ModelVersion } from '../types/vla.types.js';
 import { MULTI_TENANCY_ENABLED, DEFAULT_TENANT_ID } from '../config/features.js';
+import { dgxRunnerClient, parseDgxUri, type DgxRunnerEvent } from './dgx/DgxRunnerClient.js';
+import { experimentRepository } from '../repositories/ExperimentRepository.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -103,7 +105,15 @@ export interface SimEnvironment {
    *  so101_* environments omit it and fall back to the id-prefix heuristic. */
   embodiment?: string;
   imageUrl?: string;
+  /**
+   * 'dgx' = closed-loop rollouts run in Isaac Sim on the DGX node through the
+   * runner (DgxRunnerClient); listed only while a node is configured.
+   */
+  runner?: 'dgx';
 }
+
+/** The DGX node's Isaac task, evaluated through the runner's `eval` job. */
+export const DGX_ISAAC_ENV_ID = 'isaac_g1_door_dgx';
 
 export interface SimToRealComparison {
   modelId: string;
@@ -162,7 +172,22 @@ const AVAILABLE_ENVIRONMENTS: SimEnvironment[] = [
     backend: 'mujoco',
     embodiment: 'g1_apple_pnp',
   },
+  {
+    id: DGX_ISAAC_ENV_ID,
+    name: 'G1 Door Opening (Isaac Sim, DGX)',
+    description:
+      'Unitree G1 + Dex3 opens a hinged door in Isaac Sim 6.0 on the DGX node. Closed-loop policy ' +
+      'rollouts from pinned start poses; success = door open at least 75 degrees at the end.',
+    backend: 'isaac',
+    embodiment: 'g1_dex3',
+    runner: 'dgx',
+  },
 ];
+
+/** True when `env` is runnable here (a DGX env needs a configured node). */
+function envAvailable(env: SimEnvironment): boolean {
+  return env.runner !== 'dgx' || dgxRunnerClient.isConfigured();
+}
 
 // ============================================================================
 // PER-EMBODIMENT VLA ROLLOUT PROFILES
@@ -189,6 +214,9 @@ const G1_WALK_PROFILE: VlaEvalProfile = {
 };
 
 const VLA_EVAL_PROFILES: Record<string, VlaEvalProfile> = {
+  // Keyed by environment id, not embodiment: the DGX door task shares the
+  // g1_dex3 embodiment with the MuJoCo pick & place.
+  [DGX_ISAAC_ENV_ID]: { task: 'Open the door', maxSteps: 450 },
   g1: G1_WALK_PROFILE,
   unitree_g1: G1_WALK_PROFILE,
   // GR00T-N1.7 checkpoint contract (n187_real_only_14k): 16-step action
@@ -216,6 +244,7 @@ const VLA_EVAL_PROFILES: Record<string, VlaEvalProfile> = {
  * evaluator was given.
  */
 export function getEvalProfileForEnvironment(environment: string): VlaEvalProfile {
+  if (VLA_EVAL_PROFILES[environment]) return VLA_EVAL_PROFILES[environment];
   const env = AVAILABLE_ENVIRONMENTS.find((e) => e.id === environment);
   const embodiment = env?.embodiment;
   return (embodiment ? VLA_EVAL_PROFILES[embodiment] : undefined) ?? DEFAULT_VLA_PROFILE;
@@ -371,7 +400,10 @@ export class SimulationService extends EventEmitter {
 
   private async loadFromDatabase(): Promise<void> {
     try {
-      const failed = await simulationJobRepository.markFailedOnBoot();
+      // A DGX job keeps running on the node when this server restarts (it is a
+      // detached session there), so it is re-attached rather than failed.
+      const remote = dgxRunnerClient.isConfigured() ? [DGX_ISAAC_ENV_ID] : [];
+      const failed = await simulationJobRepository.markFailedOnBoot(remote);
       if (failed > 0) {
         console.log(`[SimulationService] Marked ${failed} orphaned job(s) as failed (server restart)`);
       }
@@ -380,6 +412,14 @@ export class SimulationService extends EventEmitter {
         this.jobs.set(job.jobId, job);
       }
       console.log(`[SimulationService] Loaded ${jobs.length} job(s) from database`);
+      for (const job of jobs) {
+        if (remote.includes(job.environment) && (job.status === 'running' || job.status === 'queued')) {
+          console.log(`[SimulationService] Re-attaching to DGX job ${job.jobId}`);
+          void this.startDgxJobProgression(job.jobId).catch((err) =>
+            console.error(`[SimulationService] Re-attaching to ${job.jobId} failed:`, err)
+          );
+        }
+      }
     } catch (err) {
       console.error('[SimulationService] Failed to load jobs from database:', err);
     }
@@ -505,8 +545,12 @@ export class SimulationService extends EventEmitter {
 
     this.emit('job:created', job);
 
-    // Choose real or mock execution
-    if (this.canRunReal()) {
+    // Choose DGX, real or mock execution
+    if (this.isDgxJob(job)) {
+      runInBackground(`[SimulationService] DGX job progression failed (${job.jobId}):`, () =>
+        this.startDgxJobProgression(job.jobId)
+      );
+    } else if (this.canRunReal()) {
       runInBackground(`[SimulationService] real job progression failed (${job.jobId}):`, () =>
         this.startRealJobProgression(job.jobId)
       );
@@ -568,6 +612,10 @@ export class SimulationService extends EventEmitter {
       proc.kill('SIGTERM');
       this.processes.delete(jobId);
     }
+    // A DGX job keeps running on the node unless it is told to stop.
+    if (this.isDgxJob(job)) {
+      void dgxRunnerClient.cancel('eval', jobId);
+    }
 
     job.status = 'failed';
     job.updatedAt = new Date();
@@ -588,7 +636,7 @@ export class SimulationService extends EventEmitter {
    * Get all available simulation environments (legacy built-in list).
    */
   getAvailableEnvironments(): SimEnvironment[] {
-    return [...AVAILABLE_ENVIRONMENTS];
+    return AVAILABLE_ENVIRONMENTS.filter(envAvailable);
   }
 
   /**
@@ -596,7 +644,9 @@ export class SimulationService extends EventEmitter {
    * rooms (TASK-171). Replaces `getAvailableEnvironments` for the picker.
    */
   async getAvailableScenes(): Promise<SimSceneRecord[]> {
-    return simSceneRepository.listAll();
+    const hidden = new Set(AVAILABLE_ENVIRONMENTS.filter((e) => !envAvailable(e)).map((e) => e.id));
+    const scenes = await simSceneRepository.listAll();
+    return scenes.filter((s) => !s.builtinEnvId || !hidden.has(s.builtinEnvId));
   }
 
   /**
@@ -605,7 +655,7 @@ export class SimulationService extends EventEmitter {
    */
   private async seedBuiltinScenes(): Promise<void> {
     try {
-      for (const env of AVAILABLE_ENVIRONMENTS) {
+      for (const env of AVAILABLE_ENVIRONMENTS.filter(envAvailable)) {
         await simSceneRepository.upsertBuiltin({
           builtinEnvId: env.id,
           name: env.name,
@@ -704,6 +754,152 @@ export class SimulationService extends EventEmitter {
   // INTERNAL: REAL JOB EXECUTION (MuJoCo subprocess)
   // ==========================================================================
 
+  /** A job whose environment runs on the DGX node. */
+  private isDgxJob(job: SimJob): boolean {
+    return AVAILABLE_ENVIRONMENTS.find((e) => e.id === job.environment)?.runner === 'dgx';
+  }
+
+  /**
+   * Closed-loop evaluation on the DGX node (Isaac Sim): the model's checkpoint
+   * must already live on the node (`dgx://<node>/…`, which is where the DGX
+   * training worker registers it). The runner reports progress lines and a
+   * result with per-rollout rows and one head-camera contact sheet per
+   * rollout; the sheets are copied here so the Frames tab can show them, and
+   * every rollout becomes an EvaluationEpisode (source 'sim') of the model.
+   */
+  private async startDgxJobProgression(jobId: string): Promise<void> {
+    const job = this.jobs.get(jobId);
+    if (!job) return;
+    if (!dgxRunnerClient.isConfigured()) {
+      return this.failJob(jobId, job, 'No DGX node is configured on this server (DGX_RUNNER_HOST)');
+    }
+    const modelVersion = await modelVersionRepository.findById(job.modelId).catch(() => null);
+    const checkpoint = modelVersion?.artifactUri ?? null;
+    if (!modelVersion || !checkpoint || !dgxRunnerClient.ownsUri(checkpoint)) {
+      return this.failJob(
+        jobId,
+        job,
+        modelVersion
+          ? `Model ${modelVersion.version} is not stored on the DGX node (artifact ${checkpoint ?? 'none'}); ` +
+              'evaluate a model trained there'
+          : `Model version ${job.modelId} not found — pick a registered model`
+      );
+    }
+
+    const framesDir = jobFramesDir(jobId);
+    mkdirSync(framesDir, { recursive: true });
+    job.status = 'running';
+    job.framesDir = framesDir;
+    job.updatedAt = new Date();
+    void simulationJobRepository
+      .update(jobId, { status: 'running', framesDir })
+      .catch((err) => console.error(`[SimulationService] Failed to persist running for ${jobId}:`, err));
+    this.emit('job:running', job);
+
+    const profile = getEvalProfileForEnvironment(job.environment);
+    const startedAt = new Date();
+    const handle = dgxRunnerClient.startFollow(
+      'eval',
+      jobId,
+      ['--checkpoint', checkpoint, '--starts', String(job.rolloutCount), '--max-steps', String(profile.maxSteps)],
+      (event) => {
+        const current = this.jobs.get(jobId);
+        if (!current || current.status !== 'running' || event.type !== 'progress') return;
+        if (typeof event.progress === 'number') current.progress = event.progress;
+        current.updatedAt = new Date();
+      }
+    );
+    this.processes.set(jobId, handle.child);
+    const result = await handle.done;
+    this.processes.delete(jobId);
+    const current = this.jobs.get(jobId);
+    if (!current || current.status !== 'running') return;
+    if (result.status !== 'completed') {
+      return this.failJob(jobId, current, String(result.error ?? 'evaluation failed on the DGX node'));
+    }
+    await this.completeDgxJob(jobId, current, result, modelVersion.id, profile.task, startedAt);
+  }
+
+  private async completeDgxJob(
+    jobId: string,
+    job: SimJob,
+    result: DgxRunnerEvent,
+    modelVersionId: string,
+    taskPrompt: string,
+    startedAt: Date
+  ): Promise<void> {
+    const metrics = (result.metrics ?? {}) as SimMetrics & Record<string, unknown>;
+    const frameRows = Array.isArray(result.frames)
+      ? (result.frames as Array<{ episode: number; step: number; file: string; path: string }>)
+      : [];
+    const frames: SimFrame[] = [];
+    for (const f of frameRows) {
+      const file = path.basename(String(f.file));
+      if (!/^[A-Za-z0-9_.-]+\.(jpg|png)$/.test(file)) continue;
+      try {
+        const uri = `dgx://${dgxRunnerClient.node}${f.path}`;
+        if (!parseDgxUri(uri)) continue;
+        await dgxRunnerClient.fetchFile(uri, path.join(job.framesDir!, file));
+        frames.push({ episode: Number(f.episode), step: Number(f.step) || 0, file });
+      } catch (err) {
+        console.error(`[SimulationService] Failed to fetch frame ${file} for ${jobId}:`, err);
+      }
+    }
+
+    job.metrics = metrics;
+    job.frames = frames;
+    job.status = 'completed';
+    job.progress = 100;
+    job.updatedAt = new Date();
+    writeFileSync(jobResultsPath(jobId), JSON.stringify({ ...result, type: undefined }, null, 1));
+
+    // One EvaluationEpisode per rollout, in rollout order, so the Evaluation
+    // page and the model's success rate count these sim runs.
+    const episodes = Array.isArray(result.episodes)
+      ? (result.episodes as Array<Record<string, unknown>>)
+      : [];
+    let t = startedAt.getTime();
+    const rows = episodes.map((ep) => {
+      const durationMs = Math.round(Number(ep.wall_s ?? 0) * 1000);
+      const begin = new Date(t);
+      t += durationMs;
+      return {
+        modelVersionId,
+        taskPrompt,
+        startedAt: begin,
+        endedAt: new Date(t),
+        durationMs,
+        success: Boolean(ep.success),
+        errorType: ep.success ? null : typeof ep.failure_mode === 'string' ? ep.failure_mode : ep.error ? 'sim_error' : null,
+        metadata: {
+          source: 'sim',
+          simJobId: jobId,
+          environment: job.environment,
+          rolloutIndex: Number(ep.unit ?? 0),
+          rolloutOrderKnown: true,
+          seed: ep.seed,
+          finalDoorAngleDeg: ep.door_angle_deg,
+          maxDoorAngleDeg: ep.max_door_angle_deg,
+          ...(ep.error ? { error: ep.error } : {}),
+          checkpoint: result.checkpoint,
+        },
+      };
+    });
+    await simulationJobRepository
+      .update(jobId, { status: 'completed', progress: 100, metrics })
+      .then(() => (frames.length > 0 ? simulationJobRepository.createFrames(jobId, frames) : undefined))
+      .catch((err) => console.error(`[SimulationService] Failed to persist completion for ${jobId}:`, err));
+    if (rows.length > 0) {
+      await experimentRepository
+        .createSimEpisodes(rows)
+        .catch((err) => console.error(`[SimulationService] Failed to record episodes for ${jobId}:`, err));
+    }
+    console.log(
+      `[SimulationService] Job completed (DGX): ${jobId}, success ${metrics.successRate}, frames=${frames.length}`
+    );
+    this.emit('job:completed', job);
+  }
+
   /**
    * Check if real MuJoCo evaluation is available
    */
@@ -723,6 +919,19 @@ export class SimulationService extends EventEmitter {
    */
   getExecutionBackend(): 'mock' | 'real' {
     return this.canRunReal() ? 'real' : 'mock';
+  }
+
+  /**
+   * The honesty label of ONE job: a DGX job is always a real Isaac Sim run,
+   * whatever the local MuJoCo evaluator's state.
+   */
+  executionBackendFor(job: SimJob): 'mock' | 'real' {
+    return this.isDgxJob(job) ? 'real' : this.getExecutionBackend();
+  }
+
+  /** The job as the API returns it: with its own `backendMode`. */
+  withBackendMode<T extends SimJob>(job: T): T & { backendMode: 'mock' | 'real' } {
+    return { ...job, backendMode: this.executionBackendFor(job) };
   }
 
   /**

@@ -260,13 +260,15 @@ async function main() {
   // (TASK-393) on the same port through one upgrade dispatcher.
   setupWebSocket(server, [teleopProxyRoute()]);
 
-  // Start server
-  server.listen(PORT, () => {
+  // Start server. HOST (e.g. 127.0.0.1) limits the interface; unset = all.
+  const onListening = () => {
     logger.info(`A2A Server running on http://localhost:${PORT}`);
     logger.info(`WebSocket available at ws://localhost:${PORT}/api/a2a/ws`);
     logger.info(`Teleop socket at ws://localhost:${PORT}/api/robots/:id/teleop/ws`);
     logger.info(`Agent card at http://localhost:${PORT}/.well-known/a2a/agent_card.json`);
-  });
+  };
+  if (process.env.HOST) server.listen(Number(PORT), process.env.HOST, onListening);
+  else server.listen(PORT, onListening);
 
   // Graceful shutdown
   const shutdown = async () => {

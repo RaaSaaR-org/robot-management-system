@@ -368,9 +368,10 @@ either:
 - write to `<name>.tmp/` and rename it when done, or
 - hold a `flock` on `<name>.lock` while writing.
 
-A training job in NeoDEM can name the dataset row as usual. A worker on the
-same DGX could resolve the URI to its local path, `<root path>/<rel>`, but
-that is not wired yet (section 12).
+A training job in NeoDEM can name the dataset row as usual. When a worker
+claims it, the claim carries `dataset.nodeLocation` (`{nodeId, path}`,
+resolved by `StorageNodeService.nodeLocalPath`), so a worker on the same DGX
+trains the directory in place (`dgx-runner/`, TASK-515).
 
 ### Researcher
 
@@ -460,5 +461,3 @@ other node. The RMS does not replicate data.
 - **Writes** through the RMS, such as uploads to a node. Writers on the DGX
   write locally; the RMS only reads.
 - **The S3 gateway** in section 9 is a suggestion, not tested.
-- **Training workers** do not resolve `dgx://` storage paths to local paths
-  yet. Today a job on the DGX is pointed at the directory directly.

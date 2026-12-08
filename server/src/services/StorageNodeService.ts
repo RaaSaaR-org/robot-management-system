@@ -603,6 +603,19 @@ export class StorageNodeService {
     return { node: this.node(parsed.nodeId), location: parsed };
   }
 
+  /**
+   * Where a node dataset lives in the node's own filesystem, for a training
+   * worker running on that node: `{ nodeId, path }`, or null when `storagePath`
+   * is not a node location or names a node or root this server does not know.
+   * The worker trains in place; nothing is copied off the node.
+   */
+  nodeLocalPath(storagePath: string | null | undefined): { nodeId: string; path: string } | null {
+    const parsed = parseNodeStoragePath(storagePath, this.config.nodes);
+    if (parsed === null || typeof parsed === 'string') return null;
+    const node = this.config.nodes.find((n) => n.id === parsed.nodeId);
+    return node ? { nodeId: node.id, path: absolutePathOf(node, parsed) } : null;
+  }
+
   /** Object access to a registered node dataset, for the episode and frame readers. */
   datasetStore(storagePath: string): DatasetObjectStore {
     const { node, location } = this.resolveDataset(storagePath);

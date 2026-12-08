@@ -14,7 +14,7 @@ import type {
 // ENUMS & CONSTANTS
 // ============================================================================
 
-export const BaseModels = ['pi0', 'pi0_6', 'openvla', 'groot', 'groot_n1_7', 'smolvla'] as const;
+export const BaseModels = ['pi0', 'pi0_6', 'openvla', 'groot', 'groot_n1_7', 'smolvla', 'diffusion'] as const;
 export type BaseModel = (typeof BaseModels)[number];
 
 export const FineTuneMethods = ['lora', 'full', 'frozen_backbone'] as const;
@@ -1098,7 +1098,7 @@ export const CosmosJobStatuses = [
 export type CosmosJobStatus = (typeof CosmosJobStatuses)[number];
 
 /** Generator recipe: Cosmos 3 forward dynamics or GR00T-Dreams neural trajectories (TASK-182). */
-export type SyntheticGeneratorMode = 'forward-dynamics' | 'neural-trajectory';
+export type SyntheticGeneratorMode = 'forward-dynamics' | 'neural-trajectory' | 'isaac-teacher';
 
 /** Per-mode generator capabilities reported by GET /synthetic-cosmos/config. */
 export interface SyntheticModeInfo {

@@ -54,6 +54,7 @@ import {
   buildConvertArgs,
   buildGenerateArgs,
   cosmosSyntheticService,
+  isaacDatasetName,
   neuralTrajBackend,
   ServiceError,
   type SyntheticGeneratorMode,
@@ -61,8 +62,8 @@ import {
 import { datasetService } from '../DatasetService.js';
 
 describe('TASK-182: generator mode configs', () => {
-  it('exposes both modes with the expected shape', () => {
-    expect(Object.keys(MODE_CONFIGS).sort()).toEqual(['forward-dynamics', 'neural-trajectory']);
+  it('exposes the three modes with the expected shape', () => {
+    expect(Object.keys(MODE_CONFIGS).sort()).toEqual(['forward-dynamics', 'isaac-teacher', 'neural-trajectory']);
 
     const fd = MODE_CONFIGS['forward-dynamics'];
     expect(fd.datasetSubdir).toBe('lerobot_cosmos_bridge');
@@ -187,9 +188,9 @@ describe('TASK-182: getConfig() mode list', () => {
     expect(typeof cfg.available).toBe('boolean');
     expect(typeof cfg.hasToken).toBe('boolean');
 
-    expect(cfg.modes).toHaveLength(2);
+    expect(cfg.modes).toHaveLength(3);
     const ids = cfg.modes.map((m) => m.id);
-    expect(ids).toEqual(['forward-dynamics', 'neural-trajectory']);
+    expect(ids).toEqual(['forward-dynamics', 'neural-trajectory', 'isaac-teacher']);
     for (const m of cfg.modes) {
       expect(m.label).toBeTruthy();
       expect(typeof m.available).toBe('boolean');
@@ -202,6 +203,27 @@ describe('TASK-182: getConfig() mode list', () => {
     expect(nt.requiresToken).toBe(false);
     // The package ships with the repo, so it must be reported available.
     expect(nt.available).toBe(true);
+  });
+
+  it('reports the Isaac teacher available only while a DGX node is configured', () => {
+    const before = process.env.DGX_RUNNER_HOST;
+    try {
+      delete process.env.DGX_RUNNER_HOST;
+      expect(cosmosSyntheticService.getConfig().modes.find((m) => m.id === 'isaac-teacher')!.available).toBe(false);
+      expect(() => cosmosSyntheticService.generate({ episodes: 2, mode: 'isaac-teacher' })).toThrow(/DGX_RUNNER_HOST/);
+      process.env.DGX_RUNNER_HOST = 'dgx-test';
+      const isaac = cosmosSyntheticService.getConfig().modes.find((m) => m.id === 'isaac-teacher')!;
+      expect(isaac.available).toBe(true);
+      expect(isaac.requiresToken).toBe(false);
+      expect(isaac.embodiment).toBe('Unitree_G1_Dex3');
+    } finally {
+      if (before === undefined) delete process.env.DGX_RUNNER_HOST;
+      else process.env.DGX_RUNNER_HOST = before;
+    }
+  });
+
+  it('names an Isaac dataset as one safe path component', () => {
+    expect(isaacDatasetName({ createdAt: '2026-12-08T01:05:37.000Z', episodes: 6 })).toBe('isaac-g1-sim-20261208-0105-6ep');
   });
 });
 

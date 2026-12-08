@@ -484,6 +484,41 @@ describe('claimNextPendingJob', () => {
     expect(result?.id).toBe('solo');
   });
 
+  it('leaves a job for another architecture pending when the worker names its baseModels', async () => {
+    // The DGX runner trains only 'diffusion'; a smolvla job must wait for a worker that can run it.
+    const vla = makeJob({ id: 'vla', baseModel: 'smolvla' });
+    trainingJobRepository.findAll.mockResolvedValue({
+      data: [vla],
+      pagination: { page: 1, pageSize: 50, total: 1, totalPages: 1 },
+    });
+
+    const result = await trainingOrchestrator.claimNextPendingJob(
+      'gpu-node-1-dp', 'cuda', ['supervised'], [], ['diffusion'],
+    );
+
+    expect(result).toBeNull();
+    expect(trainingJobService.updateJobStatus).not.toHaveBeenCalled();
+  });
+
+  it('hands a diffusion job to the worker that trains diffusion', async () => {
+    const dp = makeJob({ id: 'dp', baseModel: 'diffusion' });
+    trainingJobRepository.findAll.mockResolvedValue({
+      data: [dp],
+      pagination: { page: 1, pageSize: 50, total: 1, totalPages: 1 },
+    });
+    trainingJobRepository.findById.mockResolvedValue(dp);
+    trainingJobService.updateJobStatus.mockResolvedValue(makeJob({ id: 'dp', status: 'running' }));
+    trainingJobService.getJobDatasetsForJobs.mockResolvedValue(
+      new Map([['dp', [{ datasetId: 'a' }]]]) as never,
+    );
+
+    const result = await trainingOrchestrator.claimNextPendingJob(
+      'gpu-node-1-dp', 'cuda', ['supervised'], [], ['diffusion'],
+    );
+
+    expect(result?.id).toBe('dp');
+  });
+
   it('claims the oldest candidate and starts it', async () => {
     const newest = makeJob({ id: 'newest' });
     const oldest = makeJob({ id: 'oldest' });

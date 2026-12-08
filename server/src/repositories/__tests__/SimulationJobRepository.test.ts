@@ -399,6 +399,17 @@ describe('SimulationJobRepository.markFailedOnBoot', () => {
     expect(count).toBe(3);
   });
 
+  it('leaves jobs of remote environments alone so the service can re-attach to them', async () => {
+    mockPrisma.simulationJob.updateMany.mockResolvedValue({ count: 1 });
+
+    await simulationJobRepository.markFailedOnBoot(['isaac_g1_door_dgx']);
+
+    expect(mockPrisma.simulationJob.updateMany).toHaveBeenCalledWith({
+      where: { status: { in: ['queued', 'running'] }, environment: { notIn: ['isaac_g1_door_dgx'] } },
+      data: { status: 'failed', failureReason: 'server restart' },
+    });
+  });
+
   it('returns 0 when no jobs were in-flight', async () => {
     mockPrisma.simulationJob.updateMany.mockResolvedValue({ count: 0 });
     expect(await simulationJobRepository.markFailedOnBoot()).toBe(0);

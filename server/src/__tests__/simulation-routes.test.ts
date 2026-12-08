@@ -23,6 +23,7 @@ const { mockSimulationService, mockSimToRealValidationService, mockModelVersionR
       getEnvironmentPreview: vi.fn(),
       generateSceneFromTwin: vi.fn(),
       getExecutionBackend: vi.fn(() => 'mock'),
+      withBackendMode: vi.fn((job: Record<string, unknown>) => ({ ...job, backendMode: 'mock' })),
     },
     mockSimToRealValidationService: {
       createValidation: vi.fn(),

@@ -356,7 +356,8 @@ export class TrainingOrchestrator extends EventEmitter {
     workerId: string,
     device?: string,
     kinds: string[] = ['supervised'],
-    features: string[] = []
+    features: string[] = [],
+    baseModels?: string[]
   ): Promise<TrainingJob | null> {
     // Pull pending/queued jobs; findAll returns newest-first so we pick
     // the oldest entry (closest to head of FIFO queue).
@@ -372,6 +373,12 @@ export class TrainingOrchestrator extends EventEmitter {
     let matching = candidates.data.filter((j) =>
       kinds.includes(j.kind ?? 'supervised')
     );
+    // A worker that trains only some architectures (the DGX runner trains
+    // 'diffusion') names them; jobs for any other base model stay pending for
+    // a worker that can run them. Workers that send nothing take every model.
+    if (baseModels) {
+      matching = matching.filter((j) => j.baseModel != null && baseModels.includes(j.baseModel));
+    }
 
     // A mixture job names SEVERAL datasets with sampling weights (TASK-220),
     // and the claim response has always carried exactly one `dataset` — the
