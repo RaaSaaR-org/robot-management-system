@@ -185,6 +185,14 @@ Each entry takes:
 - `scan`: a list of `{path, maxDepth (≤6, default 3), autoRegister, robotType?}`.
   The default is one entry per root, without auto-register.
 - `maxControlSessions` and `maxStreamSessions`: default 4 each.
+- `runner`: `true` or `{bin}` (default `~/rms/bin/rms-dgx`) when the NeoDEM
+  DGX runner is installed on the node (`dgx-runner/`, TASK-515). The server
+  then runs its Isaac collect and eval jobs there over the same `ssh` entry
+  (`ssh <node> <bin> -`, the arguments as one JSON line on stdin), each on its
+  own connection outside the multiplexed one, and reads the files the runner
+  reports (`dgx://<node>/<root>/<rel>`) like any other node file. Collect runs
+  on the first node with a runner; an evaluation runs on the node that holds
+  the model's checkpoint.
 
 A root may not be `/`, a home directory, or a parent such as `/var`, `/opt`,
 `/mnt` or `/tmp` itself; use a directory inside it. It may not be in or under
@@ -368,9 +376,15 @@ either:
 - write to `<name>.tmp/` and rename it when done, or
 - hold a `flock` on `<name>.lock` while writing.
 
-A training job in NeoDEM can name the dataset row as usual. A worker on the
-same DGX could resolve the URI to its local path, `<root path>/<rel>`, but
-that is not wired yet (section 12).
+A training job in NeoDEM can name the dataset row as usual. Such a job goes
+only to a worker that claims with that node's id (`nodeId` in
+`POST /api/training/workers/claim`); a worker elsewhere has no copy and never
+gets it. That worker (the DGX runner) trains `diffusion` from scratch on one
+dataset, so a job on a node dataset that asks for anything else (another base
+model, a mixture, a start from other weights, a reward or annotate job) is
+refused at submission with 400. The claim carries `dataset.nodeLocation` (`{nodeId, path}`, resolved
+by `StorageNodeService.nodeLocalPath`), so the worker on the DGX trains the
+directory in place (`dgx-runner/`, TASK-515).
 
 ### Researcher
 
@@ -460,5 +474,3 @@ other node. The RMS does not replicate data.
 - **Writes** through the RMS, such as uploads to a node. Writers on the DGX
   write locally; the RMS only reads.
 - **The S3 gateway** in section 9 is a suggestion, not tested.
-- **Training workers** do not resolve `dgx://` storage paths to local paths
-  yet. Today a job on the DGX is pointed at the directory directly.

@@ -54,6 +54,8 @@ import { bootstrapSuperAdmin } from './database/bootstrapSuperAdmin.js';
 import { assertComplianceKeyUsable } from './security/encryption.js';
 import { huggingFaceImportService } from './services/HuggingFaceImportService.js';
 import { storageNodeService } from './services/StorageNodeService.js';
+import { dgxRunnerClient } from './services/dgx/DgxRunnerClient.js';
+import { simulationService } from './services/SimulationService.js';
 
 const PORT = process.env.PORT || 3001;
 
@@ -243,6 +245,8 @@ async function main() {
   // read over SSH. Declared in STORAGE_NODES_FILE / STORAGE_NODES; none is fine.
   storageNodeService.configure();
   storageNodeService.start(); // periodic scan + auto-register (STORAGE_NODE_SCAN_INTERVAL_MIN)
+  // DGX evaluations kept running on their node while the server was down (TASK-515).
+  void simulationService.resumeDgxJobs();
 
   await recoverInterruptedDatasetWork();
   // Uploads nobody has sent to for DATASET_UPLOAD_IDLE_MINUTES are removed (TASK-480).
@@ -260,17 +264,22 @@ async function main() {
   // (TASK-393) on the same port through one upgrade dispatcher.
   setupWebSocket(server, [teleopProxyRoute()]);
 
-  // Start server
-  server.listen(PORT, () => {
+  // Start server. HOST (e.g. 127.0.0.1) limits the interface; unset = all.
+  const onListening = () => {
     logger.info(`A2A Server running on http://localhost:${PORT}`);
     logger.info(`WebSocket available at ws://localhost:${PORT}/api/a2a/ws`);
     logger.info(`Teleop socket at ws://localhost:${PORT}/api/robots/:id/teleop/ws`);
     logger.info(`Agent card at http://localhost:${PORT}/.well-known/a2a/agent_card.json`);
-  });
+  };
+  if (process.env.HOST) server.listen(Number(PORT), process.env.HOST, onListening);
+  else server.listen(PORT, onListening);
 
   // Graceful shutdown
   const shutdown = async () => {
     logger.info('Shutting down...');
+    // First, so no ssh connection that ends from here on is read as a failed
+    // DGX job: those jobs keep running on the node and are re-attached later.
+    dgxRunnerClient.shutdown();
     processSchedulerService.stop();
     patrolSchedulerService.stop();
     patrolPhotoCleanupJob.stopSchedule();

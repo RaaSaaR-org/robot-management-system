@@ -21,6 +21,7 @@ import {
   type UpdateModelVersionInput,
 } from '../types/vla.types.js';
 import { sendFailure } from '../utils/routeErrors.js';
+import { parseIntegerParam } from '../utils/pagination.js';
 import { auditBuildAct } from '../services/buildAudit.js';
 import type { AuthenticatedRequest } from '../middleware/auth.middleware.js';
 
@@ -78,10 +79,22 @@ modelsRoutes.get('/', async (_req: Request, res: Response) => {
  * GET /api/models/versions
  * List model versions, newest first (created by TrainingOrchestrator.completeJob).
  * Response shape matches the deployment client: `{ modelVersions, pagination }`.
+ * Optional query: `artifactUriPrefix` (e.g. `dgx://` — the models whose weights
+ * stay on a DGX node, TASK-515), `page`, `pageSize` (default 50, at most 200).
  */
-modelsRoutes.get('/versions', async (_req: Request, res: Response) => {
+modelsRoutes.get('/versions', async (req: Request, res: Response) => {
   try {
-    const result = await modelVersionRepository.findAll();
+    const prefix = typeof req.query.artifactUriPrefix === 'string' ? req.query.artifactUriPrefix.trim() : '';
+    if (prefix.length > 200) {
+      return res.status(400).json({ error: 'artifactUriPrefix must be at most 200 characters' });
+    }
+    const page = parseIntegerParam(req.query.page, 'page', { min: 1 });
+    const pageSize = parseIntegerParam(req.query.pageSize, 'pageSize', { min: 1, max: 200 });
+    const result = await modelVersionRepository.findAll(
+      prefix || page !== undefined || pageSize !== undefined
+        ? { ...(prefix ? { artifactUriPrefix: prefix } : {}), page, pageSize }
+        : undefined
+    );
     res.json({ modelVersions: result.data, pagination: result.pagination });
   } catch (err) {
     sendFailure(res, err, 'Failed to list model versions', 500);

@@ -101,6 +101,7 @@ export interface ExperimentDeps {
     | 'findArmBySimJobId'
     | 'findTenantOfExperiment'
     | 'createSimEpisodes'
+    | 'adoptSimEpisodes'
     | 'listEpisodes'
     | 'latestSimToRealValidation'
   > & {
@@ -665,8 +666,11 @@ export class ExperimentService {
    * model as the runner agent with the episode ids as evidence. The rating is
    * written before the arm is marked scored, so a scored arm always has one.
    *
-   * The evaluator reports counts, not a per-rollout log, so rollout order is
-   * not known: rows are written successes first and say so in their metadata.
+   * The MuJoCo evaluator reports counts, not a per-rollout log, so rollout
+   * order is not known: rows are written successes first and say so in their
+   * metadata. A sim job that already wrote its own row per rollout (the DGX
+   * evaluator does, TASK-515) is scored from those rows instead, so the same
+   * rollouts are never counted twice.
    */
   async scoreArm(armId: string, simJob: Pick<SimJob, 'jobId' | 'rolloutCount' | 'metrics'>): Promise<ArmResult> {
     const arm = await this.deps.repo.findArm(armId);
@@ -680,10 +684,11 @@ export class ExperimentService {
     const rate = typeof m.successRate === 'number' ? Math.max(0, Math.min(1, m.successRate)) : 0;
     const succeeded = Math.min(total, int(m.successfulEpisodes) ?? Math.round(rate * total));
     const durationMs = typeof m.avgEpisodeDuration === 'number' && m.avgEpisodeDuration > 0 ? Math.round(m.avgEpisodeDuration * 1000) : 0;
-    const taskPrompt = this.deps.sim.taskPromptFor(evaluation.environment);
+    const written = await this.deps.repo.adoptSimEpisodes(simJob.jobId, { experimentId: exp.id, armId: arm.id });
+    const taskPrompt = written[0]?.taskPrompt ?? this.deps.sim.taskPromptFor(evaluation.environment);
 
     const end = this.deps.now().getTime();
-    const ids = await this.deps.repo.createSimEpisodes(
+    const ids = written.length > 0 ? written.map((w) => w.id) : await this.deps.repo.createSimEpisodes(
       Array.from({ length: total }, (_, i) => {
         const startedAt = new Date(end - (total - i) * durationMs);
         return {

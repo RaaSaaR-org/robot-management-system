@@ -11,6 +11,7 @@ import {
   type SubmitTrainingJobWithMixture,
 } from '../services/TrainingJobService.js';
 import { trainingRunExportService } from '../services/TrainingRunExportService.js';
+import { storageNodeService } from '../services/StorageNodeService.js';
 import {
   MixtureIncompatibleError,
   UnknownDatasetError,
@@ -344,12 +345,19 @@ import { parseIntegerParam } from '../utils/pagination.js';
 
 trainingWorkerRoutes.post('/claim', workerAuthMiddleware, async (req: Request, res: Response) => {
   try {
-    const { workerId, device, kinds, features } = req.body as {
+    const { workerId, device, kinds, features, baseModels, nodeId } = req.body as {
       workerId?: string;
       device?: string;
       kinds?: string[];
       /** Opt-ins. `'mixture'` = this worker can train on `datasets[]`. */
       features?: string[];
+      /** Only these architectures (e.g. a DGX node that trains only 'diffusion'). */
+      baseModels?: string[];
+      /**
+       * The storage node this worker runs on (TASK-515). Set: only jobs whose
+       * datasets are all on that node. Unset: never a job with a node dataset.
+       */
+      nodeId?: string;
     };
     if (!workerId) {
       return res.status(400).json({ error: 'workerId is required' });
@@ -366,7 +374,9 @@ trainingWorkerRoutes.post('/claim', workerAuthMiddleware, async (req: Request, r
       workerId,
       device,
       claimKinds,
-      workerFeatures
+      workerFeatures,
+      Array.isArray(baseModels) && baseModels.length > 0 ? baseModels : undefined,
+      typeof nodeId === 'string' && nodeId.trim() ? nodeId.trim() : undefined
     );
     if (!job) {
       return res.status(204).send();
@@ -414,6 +424,7 @@ trainingWorkerRoutes.post('/claim', workerAuthMiddleware, async (req: Request, r
               id: row.id,
               storagePath: row.storagePath,
               lerobotVersion: row.lerobotVersion,
+              nodeLocation: storageNodeService.nodeLocalPath(row.storagePath),
               weight: member.weight,
               position: member.position,
             }
@@ -440,6 +451,10 @@ trainingWorkerRoutes.post('/claim', workerAuthMiddleware, async (req: Request, r
             id: dataset.id,
             storagePath: dataset.storagePath,
             lerobotVersion: dataset.lerobotVersion,
+            // For a dataset on a storage node (`dgx://node/root/rel`): its
+            // directory in that node's filesystem, so a worker on the node
+            // trains in place. null for every other dataset.
+            nodeLocation: storageNodeService.nodeLocalPath(dataset.storagePath),
           }
         : null,
       datasets: rows.filter((row): row is NonNullable<typeof row> => row !== null),

@@ -163,10 +163,15 @@ export class SimulationJobRepository {
   /**
    * Mark any jobs that were still queued or running as failed.
    * Called on service boot — their subprocesses died with the previous server.
+   * Jobs in `keepEnvironments` are left alone: they run on another machine
+   * (a DGX node) and the service re-attaches to them instead.
    */
-  async markFailedOnBoot(): Promise<number> {
+  async markFailedOnBoot(keepEnvironments: string[] = []): Promise<number> {
     const res = await prisma.simulationJob.updateMany({
-      where: { status: { in: ['queued', 'running'] } },
+      where: {
+        status: { in: ['queued', 'running'] },
+        ...(keepEnvironments.length > 0 ? { environment: { notIn: keepEnvironments } } : {}),
+      },
       data: { status: 'failed', failureReason: 'server restart' },
     });
     return res.count;

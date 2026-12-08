@@ -53,6 +53,7 @@ import { analyzeDatasetIds, MixtureIncompatibleError } from './lerobot/datasetCo
 import { datasetViewService, isDatasetView } from './DatasetViewService.js';
 import { prisma } from '../database/index.js';
 import { BadRequestError, ConflictError, NotFoundError } from '../utils/errors.js';
+import { looksLikeNodeStoragePath } from '../storage/nodes/nodeUri.js';
 
 // ============================================================================
 // DEFAULT VALUES
@@ -266,6 +267,30 @@ export async function checkInitFrom(
 // ============================================================================
 
 /**
+ * The job a dataset on a storage node cannot have, or null. Such a dataset is
+ * trained only where it lives, by the DGX worker on that node (`dgx-runner/`,
+ * TASK-515), which trains `diffusion` from scratch on one dataset; every other
+ * worker reads datasets from the object store. A job no worker could ever
+ * claim is refused at submission instead of staying pending without a word.
+ */
+export function nodeDatasetRefusal(
+  datasets: Array<{ id: string; storagePath?: string | null }>,
+  job: { kind?: string; baseModel?: string | null; mixture?: boolean; initFrom?: boolean }
+): string | null {
+  const onNode = datasets.filter((d) => looksLikeNodeStoragePath(d.storagePath));
+  if (onNode.length === 0) return null;
+  const where = `Dataset ${onNode[0].id} is stored on a storage node (${onNode[0].storagePath}), where only that node's DGX worker can read it`;
+  const kind = job.kind ?? 'supervised';
+  if (kind !== 'supervised') return `${where}; a ${kind} job reads its dataset from the object store.`;
+  if (job.mixture) return `${where}, one dataset per run; train a mixture on datasets in the object store.`;
+  if (job.baseModel !== 'diffusion') {
+    return `${where}, and it trains base model 'diffusion' only, not '${job.baseModel ?? 'none'}'.`;
+  }
+  if (job.initFrom) return `${where}, and it trains from scratch; it cannot start from another model or checkpoint.`;
+  return null;
+}
+
+/**
  * Service for managing VLA training jobs
  */
 export class TrainingJobService extends EventEmitter {
@@ -371,6 +396,19 @@ export class TrainingJobService extends EventEmitter {
     // point is a refusal, not a run that fails on the GPU an hour later. Both
     // fields absent is the ordinary case and produces two nulls.
     const initFrom = await checkInitFrom(request, request.baseModel);
+
+    const cited = members
+      ? [dataset, ...(await Promise.all(members.slice(1).map((m) => datasetRepository.findById(m.datasetId))))]
+      : [dataset];
+    const nodeRefusal = nodeDatasetRefusal(
+      cited.filter((d): d is NonNullable<typeof d> => Boolean(d)),
+      {
+        baseModel: request.baseModel,
+        mixture: Boolean(members && members.length > 1),
+        initFrom: Boolean(initFrom.initFromModelVersionId || initFrom.initFromCheckpointId),
+      }
+    );
+    if (nodeRefusal) throw new BadRequestError(nodeRefusal);
 
     // Pin every view this job cites, BEFORE the job row exists (TASK-240).
     //
@@ -685,6 +723,8 @@ export class TrainingJobService extends EventEmitter {
     if (dataset.status !== 'ready') {
       throw new ConflictError(`Dataset not ready: ${request.datasetId} (status: ${dataset.status})`);
     }
+    const nodeRefusal = nodeDatasetRefusal([dataset], { kind: 'reward_model' });
+    if (nodeRefusal) throw new BadRequestError(nodeRefusal);
 
     const hyperparameters: RewardModelHyperparameters = {
       rewardType: request.rewardType,
@@ -731,6 +771,8 @@ export class TrainingJobService extends EventEmitter {
     if (dataset.status !== 'ready') {
       throw new ConflictError(`Dataset not ready: ${request.datasetId} (status: ${dataset.status})`);
     }
+    const nodeRefusal = nodeDatasetRefusal([dataset], { kind: 'annotate' });
+    if (nodeRefusal) throw new BadRequestError(nodeRefusal);
 
     const hyperparameters: AnnotateHyperparameters = {
       ...(request.episodes !== undefined ? { episodes: request.episodes } : {}),

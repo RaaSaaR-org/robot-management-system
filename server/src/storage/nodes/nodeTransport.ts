@@ -103,10 +103,14 @@ function envInt(value: string | undefined, fallback: number): number {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
 }
 
-/** The `ssh` argument list for one helper call on `node`. Exported for tests. */
+/**
+ * The `ssh` argument list for one call on `node`. Exported for tests and for
+ * the DGX runner client, which runs `<runner bin> -` instead of the helper's
+ * `<python> -` (`remoteCommand`): its input arrives on stdin too.
+ */
 export function sshArgs(
   node: StorageNodeConfig,
-  options: { controlDir?: string | null; connectTimeoutS?: number; persistS?: number } = {},
+  options: { controlDir?: string | null; connectTimeoutS?: number; persistS?: number; remoteCommand?: string } = {},
 ): string[] {
   const args = [
     '-T',
@@ -133,7 +137,7 @@ export function sshArgs(
   if (node.ssh.identityFile) args.push('-i', node.ssh.identityFile, '-o', 'IdentitiesOnly=yes');
   const destination = node.ssh.user ? `${node.ssh.user}@${node.ssh.host}` : node.ssh.host;
   // The remote command is constant: program and request arrive on stdin, so nothing a client sent reaches a shell.
-  args.push('--', destination, `${node.python} -`);
+  args.push('--', destination, options.remoteCommand ?? `${node.python} -`);
   return args;
 }
 

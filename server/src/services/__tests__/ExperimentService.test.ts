@@ -252,6 +252,38 @@ describe('the lifecycle after approval', () => {
     expect(ep.metadata).toMatchObject({ source: 'sim', simJobId: simId, armId: arm.id });
   });
 
+  it('scores from the rows a DGX evaluation already wrote instead of writing a second set (TASK-515)', async () => {
+    const exp = await running();
+    const arm = exp.arms[0];
+    await svc.onJobCompleted({ jobId: arm.trainingJobId!, modelVersionId: 'mv-a' });
+    const simId = (await svc.get(exp.id)).arms[0].simJobId!;
+    // What SimulationService.completeDgxJob writes before it emits job:completed:
+    // one row per rollout, in rollout order, with what happened in each.
+    const t0 = Date.parse('2026-12-08T10:00:00Z');
+    const written = await repo.createSimEpisodes(
+      [true, false, true, false].map((success, i) => ({
+        modelVersionId: 'mv-a',
+        taskPrompt: 'Open the printer door',
+        startedAt: new Date(t0 + i * 60_000),
+        endedAt: new Date(t0 + (i + 1) * 60_000),
+        durationMs: 60_000,
+        success,
+        errorType: success ? null : 'grasp_missed',
+        metadata: { source: 'sim', simJobId: simId, rolloutIndex: i, rolloutOrderKnown: true },
+      }))
+    );
+
+    await svc.onSimCompleted(simJob(simId, 0.5, 4));
+
+    expect(repo.episodes.size).toBe(4); // not 8
+    const scored = (await svc.get(exp.id)).arms[0];
+    expect(scored.status).toBe('scored');
+    expect(scored.result).toMatchObject({ successCount: 2, episodeCount: 4, taskPrompt: 'Open the printer door' });
+    expect(scored.result!.evaluationEpisodeIds).toEqual(written);
+    // The rows now also say which experiment and arm they scored.
+    expect(repo.episodes.get(written[0])!.metadata).toMatchObject({ simJobId: simId, experimentId: exp.id, armId: arm.id, rolloutOrderKnown: true });
+  });
+
   it('cites a sim-to-real validation when one exists', async () => {
     const exp = await running();
     const arm = exp.arms[0];

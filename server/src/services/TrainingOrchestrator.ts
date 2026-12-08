@@ -22,9 +22,12 @@ import {
 } from '../repositories/index.js';
 import { getJobQueue, natsClient } from '../messaging/index.js';
 import { trainingJobService } from './TrainingJobService.js';
+import { storageNodeService } from './StorageNodeService.js';
+import { looksLikeNodeStoragePath } from '../storage/nodes/nodeUri.js';
 import { RewardTypes } from '../types/vla.types.js';
 import type {
   TrainingJob,
+  TrainingJobStatus,
   TrainingMetrics,
   Hyperparameters,
   Dataset,
@@ -43,6 +46,11 @@ import type {
   EtaState,
   JobProgress,
 } from '../types/training.types.js';
+
+/** Pending jobs read per page while a worker claims. */
+const CLAIM_PAGE_SIZE = 50;
+/** Most pages one claim reads, from the oldest: 1000 pending jobs. */
+const CLAIM_MAX_PAGES = 20;
 
 // ============================================================================
 // HYPERPARAMETER VALIDATION SCHEMA (Zod)
@@ -163,6 +171,12 @@ export class TrainingOrchestrator extends EventEmitter {
   // empty for anything reported before the last restart.
   private checkpoints: Map<string, { epoch: number; uri: string }[]> = new Map();
   private workers: Map<string, WorkerStatus> = new Map();
+
+  /** Jobs already logged as matching no worker (datasets on an unknown node or several places). */
+  private unroutableLogged = new Set<string>();
+  /** Completions being processed, by job id: an overlapping resend waits for the first. */
+  private readonly completing = new Map<string, Promise<{ job: TrainingJob | null; modelVersionId: string | null }>>();
+
   private workerCleanupTimer: NodeJS.Timeout | null = null;
   private initialized = false;
 
@@ -356,49 +370,24 @@ export class TrainingOrchestrator extends EventEmitter {
     workerId: string,
     device?: string,
     kinds: string[] = ['supervised'],
-    features: string[] = []
+    features: string[] = [],
+    baseModels?: string[],
+    nodeId?: string
   ): Promise<TrainingJob | null> {
-    // Pull pending/queued jobs; findAll returns newest-first so we pick
-    // the oldest entry (closest to head of FIFO queue).
-    const candidates = await trainingJobRepository.findAll({
-      status: ['pending', 'queued'],
-      page: 1,
-      pageSize: 50,
-    });
-
-    // Filter by job kind so a supervised VLA worker never claims a sim_rl
-    // job and vice-versa (TASK-172.C). Defaults to 'supervised' for back-compat
-    // with existing training-workers that don't send `kinds`.
-    let matching = candidates.data.filter((j) =>
-      kinds.includes(j.kind ?? 'supervised')
-    );
-
-    // A mixture job names SEVERAL datasets with sampling weights (TASK-220),
-    // and the claim response has always carried exactly one `dataset` — the
-    // job's `datasetId`, which is member 0. A worker that predates mixtures
-    // would therefore claim a two-dataset run, train on the first, and report
-    // success: a job that says it trained on 43-wide whole-body data and
-    // 28-wide arm data when it only ever saw one of them. That is precisely the
-    // silent wrongness the compatibility report exists to prevent, and it is
-    // worse coming from the trainer than from the loader.
-    //
-    // So workers opt in, the same way `kinds` already lets a sim trainer take
-    // only sim_rl jobs: send `features: ['mixture']`. Until a worker does,
-    // mixture jobs stay pending — visibly waiting, which an operator can see and
-    // act on, rather than quietly half-trained.
-    if (!features.includes('mixture') && matching.length > 0) {
-      const members = await trainingJobService.getJobDatasetsForJobs(
-        matching.map((j) => ({ id: j.id, datasetId: j.datasetId ?? null }))
-      );
-      const skipped = matching.filter((j) => (members.get(j.id)?.length ?? 0) > 1);
-      if (skipped.length > 0) {
-        console.log(
-          `[TrainingOrchestrator] Worker ${workerId} does not declare features:['mixture']; `
-          + `leaving ${skipped.length} mixture job(s) pending: ${skipped.map((j) => j.id).join(', ')}`
-        );
-        const skippedIds = new Set(skipped.map((j) => j.id));
-        matching = matching.filter((j) => !skippedIds.has(j.id));
-      }
+    // The oldest pending job this worker can take (FIFO). findAll pages
+    // newest-first, so the pages are read from the last (oldest) one back:
+    // filtering one page of 50 would let 50 newer jobs no worker of this kind
+    // can take (node datasets while the node's worker is offline, another
+    // architecture) hide every older job it could.
+    const status: TrainingJobStatus[] = ['pending', 'queued'];
+    const firstPage = await trainingJobRepository.findAll({ status, page: 1, pageSize: CLAIM_PAGE_SIZE });
+    const totalPages = Math.max(1, firstPage.pagination?.totalPages ?? 1);
+    let matching: TrainingJob[] = [];
+    for (let page = totalPages; page >= Math.max(1, totalPages - CLAIM_MAX_PAGES + 1); page--) {
+      const batch =
+        page === 1 ? firstPage : await trainingJobRepository.findAll({ status, page, pageSize: CLAIM_PAGE_SIZE });
+      matching = await this.claimableFor(workerId, batch.data, kinds, features, baseModels, nodeId);
+      if (matching.length > 0) break;
     }
 
     // Touch the worker registry on every claim poll so idle workers
@@ -419,6 +408,117 @@ export class TrainingOrchestrator extends EventEmitter {
       `[TrainingOrchestrator] Job ${job.id} claimed by worker ${workerId}`
     );
     return started;
+  }
+
+  /**
+   * The jobs of one page (newest-first) that this worker may claim: its kinds,
+   * its base models, mixtures only with `features: ['mixture']`, and routed by
+   * where the datasets live (`nodeId`).
+   */
+  private async claimableFor(
+    workerId: string,
+    candidates: TrainingJob[],
+    kinds: string[],
+    features: string[],
+    baseModels: string[] | undefined,
+    nodeId: string | undefined
+  ): Promise<TrainingJob[]> {
+    // Filter by job kind so a supervised VLA worker never claims a sim_rl
+    // job and vice-versa (TASK-172.C). Defaults to 'supervised' for back-compat
+    // with existing training-workers that don't send `kinds`.
+    let matching = candidates.filter((j) =>
+      kinds.includes(j.kind ?? 'supervised')
+    );
+    // A worker that trains only some architectures (the DGX runner trains
+    // 'diffusion') names them; jobs for any other base model stay pending for
+    // a worker that can run them. Workers that send nothing take every model.
+    if (baseModels) {
+      matching = matching.filter((j) => j.baseModel != null && baseModels.includes(j.baseModel));
+    }
+
+    // A mixture job names SEVERAL datasets with sampling weights (TASK-220),
+    // and the claim response has always carried exactly one `dataset` — the
+    // job's `datasetId`, which is member 0. A worker that predates mixtures
+    // would therefore claim a two-dataset run, train on the first, and report
+    // success: a job that says it trained on 43-wide whole-body data and
+    // 28-wide arm data when it only ever saw one of them. That is precisely the
+    // silent wrongness the compatibility report exists to prevent, and it is
+    // worse coming from the trainer than from the loader.
+    //
+    // So workers opt in, the same way `kinds` already lets a sim trainer take
+    // only sim_rl jobs: send `features: ['mixture']`. Until a worker does,
+    // mixture jobs stay pending — visibly waiting, which an operator can see and
+    // act on, rather than quietly half-trained.
+    const members =
+      matching.length > 0
+        ? await trainingJobService.getJobDatasetsForJobs(
+            matching.map((j) => ({ id: j.id, datasetId: j.datasetId ?? null }))
+          )
+        : new Map<string, Array<{ datasetId: string }>>();
+    if (!features.includes('mixture') && matching.length > 0) {
+      const skipped = matching.filter((j) => (members.get(j.id)?.length ?? 0) > 1);
+      if (skipped.length > 0) {
+        console.log(
+          `[TrainingOrchestrator] Worker ${workerId} does not declare features:['mixture']; `
+          + `leaving ${skipped.length} mixture job(s) pending: ${skipped.map((j) => j.id).join(', ')}`
+        );
+        const skippedIds = new Set(skipped.map((j) => j.id));
+        matching = matching.filter((j) => !skippedIds.has(j.id));
+      }
+    }
+
+    if (matching.length > 0) {
+      matching = await this.routeByDatasetNode(matching, members, nodeId);
+    }
+    return matching;
+  }
+
+  /**
+   * A dataset that stays on a storage node (`dgx://<node>/…`, TASK-514) can be
+   * trained only on that node: a worker anywhere else has no copy and would
+   * claim the job just to fail it. So node datasets are opt-in, like mixtures:
+   *
+   * - a worker that declares no `nodeId` (every ordinary worker) never gets a
+   *   job with a dataset on a node — its behaviour is otherwise unchanged;
+   * - a worker that declares `nodeId` (the DGX runner's worker sends its node)
+   *   gets only jobs whose every dataset is on that node. It does not fetch
+   *   ordinary datasets, so it gets none of those either.
+   *
+   * A job whose datasets span nodes, mix node and ordinary datasets, or name a
+   * node this server does not know matches no worker and stays pending; that
+   * is logged once per job.
+   */
+  private async routeByDatasetNode(
+    jobs: TrainingJob[],
+    members: Map<string, Array<{ datasetId: string }>>,
+    nodeId: string | undefined
+  ): Promise<TrainingJob[]> {
+    const datasetIdsOf = (job: TrainingJob): string[] => {
+      const listed = members.get(job.id);
+      if (listed && listed.length > 0) return listed.map((m) => m.datasetId);
+      return job.datasetId ? [job.datasetId] : [];
+    };
+    const paths = await datasetRepository.findStoragePaths([...new Set(jobs.flatMap(datasetIdsOf))]);
+    // null = an ordinary dataset, a node id = on that node, '' = a node path this server cannot resolve.
+    const nodeOf = (datasetId: string): string | null => {
+      const storagePath = paths.get(datasetId);
+      if (!looksLikeNodeStoragePath(storagePath)) return null;
+      return storageNodeService.nodeLocalPath(storagePath)?.nodeId ?? '';
+    };
+    const kept: TrainingJob[] = [];
+    for (const job of jobs) {
+      const places = new Set(datasetIdsOf(job).map(nodeOf));
+      const place = places.size === 0 ? null : places.size === 1 ? [...places][0] : '';
+      if (place === '' && !this.unroutableLogged.has(job.id)) {
+        this.unroutableLogged.add(job.id);
+        console.log(
+          `[TrainingOrchestrator] Job ${job.id} stays pending: its datasets are on a storage node this server `
+          + 'does not know, or on more than one place (nodes, or a node and the object store); no worker can train it'
+        );
+      }
+      if (nodeId ? place === nodeId : place === null) kept.push(job);
+    }
+    return kept;
   }
 
   /**
@@ -610,12 +710,34 @@ export class TrainingOrchestrator extends EventEmitter {
     job: TrainingJob | null;
     modelVersionId: string | null;
   }> {
+    // A worker resends /complete when the answer to an earlier one got lost
+    // (a dropped tunnel); the two may even overlap. The second one answers
+    // with what the first produced instead of registering a second model.
+    const inFlight = this.completing.get(request.jobId);
+    if (inFlight) return inFlight;
+    const run = this.completeJobOnce(request);
+    this.completing.set(request.jobId, run);
+    try {
+      return await run;
+    } finally {
+      this.completing.delete(request.jobId);
+    }
+  }
+
+  private async completeJobOnce(request: WorkerCompleteRequest): Promise<{
+    job: TrainingJob | null;
+    modelVersionId: string | null;
+  }> {
     const { jobId, artifactUri, finalMetrics } = request;
 
     const job = await trainingJobRepository.findById(jobId);
     if (!job) {
       console.error(`[TrainingOrchestrator] Job not found: ${jobId}`);
       return { job: null, modelVersionId: null };
+    }
+    if (job.status === 'completed') {
+      console.log(`[TrainingOrchestrator] Job ${jobId} is already completed; repeated /complete ignored`);
+      return { job, modelVersionId: job.modelVersionId ?? null };
     }
 
     // reward_model / annotate jobs (TASK-179) persist their result payloads
@@ -813,12 +935,20 @@ export class TrainingOrchestrator extends EventEmitter {
   async failJob(request: WorkerFailedRequest): Promise<TrainingJob | null> {
     const { jobId, error, lastCheckpoint } = request;
 
+    // A job that already ended stays as it ended: a resent /failed (its first
+    // answer got lost) or a late one after /complete or a cancel changes
+    // nothing and announces nothing.
+    const job = await trainingJobRepository.findById(jobId);
+    if (job && (job.status === 'completed' || job.status === 'failed' || job.status === 'cancelled')) {
+      console.log(`[TrainingOrchestrator] Job ${jobId} already ${job.status}; /failed ignored (${error})`);
+      return job;
+    }
+
     // Clean up ETA state
     this.etaStates.delete(jobId);
 
     // Store last checkpoint if provided
     if (lastCheckpoint) {
-      const job = await trainingJobRepository.findById(jobId);
       if (job) {
         // Same path as a worker-reported checkpoint, so the dying job's last
         // artifact is persisted rather than only cached (TASK-238).

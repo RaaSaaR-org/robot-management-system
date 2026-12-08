@@ -133,6 +133,14 @@ export class FakeExperimentRepo {
     });
   }
 
+  async adoptSimEpisodes(simJobId: string, tag: { experimentId: string; armId: string }) {
+    const mine = [...this.episodes.values()]
+      .filter((e) => e.metadata.simJobId === simJobId)
+      .sort((a, b) => a.startedAt.getTime() - b.startedAt.getTime());
+    for (const e of mine) e.metadata = { ...e.metadata, ...tag };
+    return mine.map((e) => ({ id: e.id, taskPrompt: e.taskPrompt }));
+  }
+
   async listEpisodes(ids: string[]) {
     return ids.filter((id) => this.episodes.has(id)).map((id) => {
       const e = this.episodes.get(id)!;

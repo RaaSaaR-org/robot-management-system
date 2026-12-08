@@ -39,6 +39,23 @@ describe('parseStorageNodes', () => {
       { path: 'datasets/lab/raw', maxDepth: 3, autoRegister: false },
     ]);
     expect(node.maxControlSessions + node.maxStreamSessions).toBeLessThan(10); // below sshd's MaxSessions
+    expect(node.runner).toBeUndefined();
+  });
+
+  it('marks a node that runs the DGX runner (TASK-515)', () => {
+    const { nodes, errors } = parseStorageNodes({ nodes: [
+      { ...DGX, runner: true },
+      { ...DGX, id: 'gpu-node-2', runner: { bin: '/opt/rms/bin/rms-dgx' } },
+      { ...DGX, id: 'gpu-node-3', runner: {} },
+      { ...DGX, id: 'gpu-node-4', runner: false },
+    ] });
+    expect(errors).toEqual([]);
+    expect(nodes.map((n) => n.runner)).toEqual([
+      { bin: '~/rms/bin/rms-dgx' },
+      { bin: '/opt/rms/bin/rms-dgx' },
+      { bin: '~/rms/bin/rms-dgx' },
+      undefined,
+    ]);
   });
 
   it('scans every root when no scan list is given', () => {
@@ -84,6 +101,9 @@ describe('parseStorageNodes', () => {
     [{ ...DGX, roots: {} }, /no roots/],
     [{ ...DGX, scan: ['elsewhere/x'] }, /does not start with a declared root/],
     [{ ...DGX, scan: ['datasets/../..'] }, /not a plain path/],
+    [{ ...DGX, runner: { bin: 'rms-dgx; id' } }, /runner/],
+    [{ ...DGX, runner: { bin: '~/../../bin/sh' } }, /runner/],
+    [{ ...DGX, runner: 'yes' }, /runner/],
   ])('skips an invalid entry with a reason (%#)', (entry, reason) => {
     const { nodes, errors } = parseStorageNodes({ nodes: [entry] });
     expect(nodes).toEqual([]);

@@ -99,6 +99,12 @@ describe('sshArgs', () => {
     }
   });
 
+  it('runs another constant command (the DGX runner) the same way when asked', () => {
+    const args = sshArgs(node, { controlDir: null, remoteCommand: '~/rms/bin/rms-dgx -' });
+    expect(args.slice(args.indexOf('--'))).toEqual(['--', 'localhost', '~/rms/bin/rms-dgx -']);
+    expect(args).toContain('ControlMaster=no');
+  });
+
   it('does not multiplex when the socket path would be too long for the OS', () => {
     const args = sshArgs(node, { controlDir: `/tmp/${'x'.repeat(100)}` });
     expect(args).toContain('ControlMaster=no');

@@ -45,7 +45,7 @@ simulationRoutes.post('/jobs', async (req: Request, res: Response) => {
     }
 
     res.status(201).json({
-      job,
+      job: simulationService.withBackendMode(job),
       // Honesty label (TASK-184 Phase 3): 'real' = MuJoCo evaluator subprocess,
       // 'mock' = generated metrics. NOT the sim engine (that is job.backend).
       backend: simulationService.getExecutionBackend(),
@@ -77,7 +77,10 @@ simulationRoutes.get('/jobs', async (req: Request, res: Response) => {
 
     const jobs = simulationService.listJobs(filter);
 
-    res.json({ jobs, backend: simulationService.getExecutionBackend() });
+    res.json({
+      jobs: jobs.map((j) => simulationService.withBackendMode(j)),
+      backend: simulationService.getExecutionBackend(),
+    });
   } catch (error) {
     console.error('[SimulationRoutes] Error listing jobs:', error);
     sendFailure(res, error, 'Failed to list simulation jobs', 500);
@@ -96,7 +99,7 @@ simulationRoutes.get('/jobs/:id', async (req: Request, res: Response) => {
       return res.status(404).json({ error: 'Simulation job not found' });
     }
 
-    res.json({ job, backend: simulationService.getExecutionBackend() });
+    res.json({ job: simulationService.withBackendMode(job), backend: simulationService.getExecutionBackend() });
   } catch (error) {
     console.error('[SimulationRoutes] Error getting job:', error);
     sendFailure(res, error, 'Failed to get simulation job', 500);

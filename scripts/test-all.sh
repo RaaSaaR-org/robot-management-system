@@ -31,7 +31,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SKIP_PW=false
-# --python-only runs stages 3a-3d and nothing else. CI has its own jobs for the
+# --python-only runs stages 2d and 3-3e and nothing else. CI has its own jobs for the
 # typechecks, the vitest suites and Playwright; what it did NOT have, until
 # 2026-09-06, was anything running the python. Giving it one entry point here
 # rather than four inlined pytest invocations means the CI job and a developer's
@@ -293,6 +293,24 @@ else
   echo "  NOT RUN: no usable python3 (HARDWARE_PYTHON unset or not executable, and no"
   echo "  python3 on PATH). The Isaac offline verifiers need only the standard library,"
   echo "  so this counts as a FAILURE, not a skip."
+  FAILURES=$((FAILURES + 1))
+fi
+
+# ------------------------------------------------ 3e. DGX runner (python, TASK-515)
+# dgx-runner/rms_dgx.py is the node side of Collect -> Train -> Evaluate on a DGX: the
+# training worker, the job re-attach and the Isaac job bookkeeping. It is stdlib-only
+# (Python >= 3.9; the node has nothing else to rely on), so like 3d it needs nothing but a
+# python3 and has no skip path: no interpreter is a FAILURE. Same interpreter as 3d. Its
+# tests start a fake trainer process and send the test process a SIGHUP (what `tmux
+# kill-session` delivers), which is why it is its own unittest run and not part of 3c.
+step "DGX runner (unittest)"
+if [ -n "$VERIFY_PY" ]; then
+  echo "  interpreter: $VERIFY_PY ($("$VERIFY_PY" -V 2>&1))"
+  (cd "$REPO_ROOT" && "$VERIFY_PY" -m unittest discover -s dgx-runner/tests) \
+    || { echo "  dgx-runner unittest FAILED"; FAILURES=$((FAILURES + 1)); }
+else
+  echo "  NOT RUN: no usable python3 for the DGX runner tests (stdlib only), so this counts"
+  echo "  as a FAILURE, not a skip."
   FAILURES=$((FAILURES + 1))
 fi
 

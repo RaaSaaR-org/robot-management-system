@@ -58,6 +58,13 @@ export function runName(job: SimJob, scenes: SimScene[]): string {
   return `${job.modelId} on ${scene?.name ?? job.environment}`;
 }
 
+/** Built-in scenes that run on the DGX node (Isaac Sim through the runner). */
+export const DGX_SCENE_ENV_IDS = ['isaac_g1_door_dgx'];
+
+export function isDgxScene(scene: { builtinEnvId: string | null } | undefined): boolean {
+  return Boolean(scene?.builtinEnvId && DGX_SCENE_ENV_IDS.includes(scene.builtinEnvId));
+}
+
 export function backendLabel(backend: string): string {
   return backend === 'isaac' ? 'Isaac Lab' : backend === 'mujoco' ? 'MuJoCo' : backend;
 }

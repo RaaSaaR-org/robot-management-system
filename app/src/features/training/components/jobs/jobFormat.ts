@@ -15,6 +15,7 @@ export const BASE_MODEL_LABELS: Record<BaseModel, string> = {
   openvla: 'OpenVLA',
   groot: 'GR00T',
   groot_n1_7: 'GR00T N1.7',
+  diffusion: 'Diffusion Policy',
 };
 
 export const FINE_TUNE_LABELS: Record<string, string> = {

@@ -45,6 +45,8 @@ export interface SimEpisodeData {
   endedAt: Date;
   durationMs: number;
   success: boolean;
+  /** Why a failed rollout failed (the evaluator's failure mode), shown as its error. */
+  errorType?: string | null;
   metadata: Record<string, unknown>;
 }
 
@@ -165,6 +167,7 @@ export class ExperimentRepository {
             endedAt: r.endedAt,
             durationMs: r.durationMs,
             success: r.success,
+            errorType: r.success ? null : (r.errorType ?? null),
             metadata: JSON.stringify(r.metadata),
           },
           select: { id: true },
@@ -173,6 +176,44 @@ export class ExperimentRepository {
       }
     });
     return ids;
+  }
+
+  /**
+   * The sim rows a job already wrote for its rollouts, oldest first — the DGX
+   * evaluator writes one per rollout with what happened in it — tagged with the
+   * experiment and arm that score them. Empty when the job wrote none.
+   */
+  async adoptSimEpisodes(
+    simJobId: string,
+    tag: { experimentId: string; armId: string }
+  ): Promise<Array<{ id: string; taskPrompt: string }>> {
+    const parse = (raw: string): Record<string, unknown> => {
+      try {
+        const value = JSON.parse(raw) as unknown;
+        return value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
+      } catch {
+        return {};
+      }
+    };
+    // metadata is a JSON string written by JSON.stringify (no spaces), so the
+    // key/value pair is a plain substring; the parse below makes it exact.
+    const rows = await prisma.evaluationEpisode.findMany({
+      where: { source: 'sim', metadata: { contains: `"simJobId":${JSON.stringify(simJobId)}` } },
+      orderBy: { startedAt: 'asc' },
+      select: { id: true, taskPrompt: true, metadata: true },
+    });
+    const mine = rows.filter((r) => parse(r.metadata).simJobId === simJobId);
+    if (mine.length > 0) {
+      await prisma.$transaction(
+        mine.map((r) =>
+          prisma.evaluationEpisode.update({
+            where: { id: r.id },
+            data: { metadata: JSON.stringify({ ...parse(r.metadata), ...tag }) },
+          })
+        )
+      );
+    }
+    return mine.map(({ id, taskPrompt }) => ({ id, taskPrompt }));
   }
 
   /** The evaluation rows an arm is scored from. */

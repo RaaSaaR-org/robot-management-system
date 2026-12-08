@@ -11,6 +11,27 @@ import { simulationApi } from '../api/simulationApi';
 import type { SimJob } from '../types';
 import { GLOSSARY } from './simFormat';
 
+/** A frame image loaded through the authenticated API client (see `fetchFrameUrl`). */
+function FrameImage({ jobId, file, alt, className }: { jobId: string; file: string; alt: string; className: string }) {
+  const [src, setSrc] = useState<string | null>(null);
+  useEffect(() => {
+    let url: string | null = null;
+    let cancelled = false;
+    simulationApi
+      .fetchFrameUrl(jobId, file)
+      .then((u) => {
+        if (cancelled) URL.revokeObjectURL(u);
+        else setSrc((url = u));
+      })
+      .catch(() => setSrc(null));
+    return () => {
+      cancelled = true;
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [jobId, file]);
+  return src ? <img src={src} alt={alt} className={className} /> : <div aria-label={alt} className={cn(className, 'bg-inset')} />;
+}
+
 export function FrameViewer({ job }: { job: SimJob }) {
   const frames = useMemo(() => job.frames ?? [], [job.frames]);
   const episodes = useMemo(() => [...new Set(frames.map((f) => f.episode))].sort((a, b) => a - b), [frames]);
@@ -47,11 +68,11 @@ export function FrameViewer({ job }: { job: SimJob }) {
       <Panel.Body className="flex flex-col gap-4">
         {current && (
           <figure className="flex flex-col items-center gap-2">
-            <img
-              src={simulationApi.getFrameUrl(job.jobId, current.file)}
+            <FrameImage
+              jobId={job.jobId}
+              file={current.file}
               alt={`Episode ${current.episode}, step ${current.step}`}
               className="w-full max-w-2xl rounded-control border border-line"
-              loading="lazy"
             />
             <figcaption className="text-xs text-ink-tertiary">Step {current.step}</figcaption>
           </figure>
@@ -70,7 +91,7 @@ export function FrameViewer({ job }: { job: SimJob }) {
                   i === index ? 'border-primary' : 'border-transparent opacity-70 hover:opacity-100'
                 )}
               >
-                <img src={simulationApi.getFrameUrl(job.jobId, frame.file)} alt="" className="h-16 w-24 object-cover" loading="lazy" />
+                <FrameImage jobId={job.jobId} file={frame.file} alt="" className="h-16 w-24 object-cover" />
                 <div className="bg-inset py-0.5 text-center text-xs text-ink-tertiary">{frame.step}</div>
               </button>
             ))}

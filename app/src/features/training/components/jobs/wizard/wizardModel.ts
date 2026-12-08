@@ -49,6 +49,7 @@ export const BASE_MODEL_OPTIONS: { value: BaseModel; label: string; description:
   { value: 'openvla', label: 'OpenVLA', description: 'Open vision-language-action model' },
   { value: 'groot', label: 'GR00T', description: 'NVIDIA GR00T foundation model' },
   { value: 'groot_n1_7', label: 'GR00T N1.7', description: 'NVIDIA GR00T N1.7 via native LeRobot' },
+  { value: 'diffusion', label: 'Diffusion Policy', description: 'Trained from scratch on a DGX node (LeRobot diffusion), for datasets stored there' },
 ];
 
 /** The picker's name for an architecture: "Pi0", never the id shouted ("PI0"). */
@@ -70,6 +71,9 @@ const UNITREE_G1 = /(^|[^a-z0-9])g1([^a-z0-9]|$)/i;
  */
 export function suggestBaseModel(dataset: Dataset | undefined): BaseModel | null {
   if (!dataset) return null;
+  // A dataset that lives on a DGX node is trained there, and the node's
+  // trainer is the Diffusion Policy one.
+  if (dataset.storagePath?.startsWith('dgx://')) return 'diffusion';
   const names = [dataset.robotType?.name, dataset.robotType?.model, dataset.infoJson?.robot_type, datasetShape(dataset).robotType];
   const isG1 = names.some((name) => typeof name === 'string' && UNITREE_G1.test(name.replace(/[_-]+/g, ' ')));
   return isG1 ? 'groot_n1_7' : null;

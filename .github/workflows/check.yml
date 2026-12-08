@@ -5,8 +5,8 @@ name: Check
 #   - app         typecheck + unit tests + build (default mode)
 #   - app         build with VITE_DEMO_MODE=true (mirrors deploy-demo.yml)
 #   - robot-agent typecheck + unit tests
-#   - python       the four suites test-all.sh runs (sim, curation, hardware
-#                  sidecar, Isaac offline verifiers)
+#   - python       the five suites test-all.sh runs (sim, curation, hardware
+#                  sidecar, Isaac offline verifiers, DGX runner)
 #   - e2e          the Playwright demo gate
 #   - release-tooling  the changelog generator prepare-release-pr.yml runs
 #
@@ -233,7 +233,7 @@ jobs:
         with:
           python-version: '3.12'
 
-      # One interpreter for all four stages. `test-all.sh` lets each of them
+      # One interpreter for all five stages. `test-all.sh` lets each of them
       # fall back to whichever venv exists, so a single environment that
       # satisfies the union is exactly what it expects to find.
       #   * curation  -> requirements.txt (pyarrow, pandas, ffmpeg round-trip)
@@ -241,6 +241,7 @@ jobs:
       #   * sidecar   -> numpy + pytest, plus httpx and pyzmq so the SmolVLA and
       #                  teleimager cases RUN instead of skipping themselves
       #   * verifiers -> stdlib only
+      #   * DGX runner (dgx-runner/tests) -> stdlib only
       - name: Install ffmpeg and headless rendering
         run: sudo apt-get update && sudo apt-get install -y ffmpeg libosmesa6 cmake
 

@@ -44,6 +44,18 @@ vi.mock('../../repositories/index.js', () => ({
   },
   datasetRepository: {
     findById: vi.fn(),
+    findStoragePaths: vi.fn(),
+  },
+}));
+
+// Storage nodes this test server knows (TASK-514): a dataset at
+// `dgx://<node>/<root>/<rel>` on one of them resolves; any other node does not.
+vi.mock('../StorageNodeService.js', () => ({
+  storageNodeService: {
+    nodeLocalPath: vi.fn((storagePath: string | null | undefined) => {
+      const m = /^dgx:\/\/([^/]+)\/(.+)$/.exec(storagePath ?? '');
+      return m && ['gpu-node-1', 'gpu-node-2'].includes(m[1]) ? { nodeId: m[1], path: `/home/robot/${m[2]}` } : null;
+    }),
   },
 }));
 
@@ -161,6 +173,8 @@ beforeEach(() => {
   // Default queue/run counts so listWorkers() is safe everywhere.
   trainingJobRepository.findByStatus.mockResolvedValue([]);
   trainingJobRepository.findRunning.mockResolvedValue([]);
+  // No dataset lives on a storage node unless a test says so.
+  datasetRepository.findStoragePaths.mockResolvedValue(new Map());
 
   // Checkpoint rows round-trip: upsert on (jobId, epoch) and read back by
   // epoch, the way the real repository does.
@@ -484,6 +498,159 @@ describe('claimNextPendingJob', () => {
     expect(result?.id).toBe('solo');
   });
 
+  it('leaves a job for another architecture pending when the worker names its baseModels', async () => {
+    // The DGX runner trains only 'diffusion'; a smolvla job must wait for a worker that can run it.
+    const vla = makeJob({ id: 'vla', baseModel: 'smolvla' });
+    trainingJobRepository.findAll.mockResolvedValue({
+      data: [vla],
+      pagination: { page: 1, pageSize: 50, total: 1, totalPages: 1 },
+    });
+
+    const result = await trainingOrchestrator.claimNextPendingJob(
+      'gpu-node-1-dp', 'cuda', ['supervised'], [], ['diffusion'],
+    );
+
+    expect(result).toBeNull();
+    expect(trainingJobService.updateJobStatus).not.toHaveBeenCalled();
+  });
+
+  it('hands a diffusion job to the worker that trains diffusion', async () => {
+    const dp = makeJob({ id: 'dp', baseModel: 'diffusion' });
+    trainingJobRepository.findAll.mockResolvedValue({
+      data: [dp],
+      pagination: { page: 1, pageSize: 50, total: 1, totalPages: 1 },
+    });
+    trainingJobRepository.findById.mockResolvedValue(dp);
+    trainingJobService.updateJobStatus.mockResolvedValue(makeJob({ id: 'dp', status: 'running' }));
+    trainingJobService.getJobDatasetsForJobs.mockResolvedValue(
+      new Map([['dp', [{ datasetId: 'a' }]]]) as never,
+    );
+
+    const result = await trainingOrchestrator.claimNextPendingJob(
+      'gpu-node-1-dp', 'cuda', ['supervised'], [], ['diffusion'],
+    );
+
+    expect(result?.id).toBe('dp');
+  });
+
+  // -------------------------------------------------------------------------
+  // Datasets that stay on a storage node (TASK-515). Only a worker on that node
+  // has the files; a worker anywhere else would claim the job just to fail it.
+  // -------------------------------------------------------------------------
+
+  describe('a dataset on a storage node', () => {
+    const STORAGE: Record<string, string> = {
+      'ds-plain': 'datasets/abc',
+      'ds-node1': 'dgx://gpu-node-1/datasets/lab/door_v1',
+      'ds-node1b': 'dgx://gpu-node-1/datasets/lab/door_v2',
+      'ds-node2': 'dgx://gpu-node-2/datasets/lab/door_v1',
+      'ds-unknown': 'dgx://gone-node/datasets/lab/door_v1',
+    };
+
+    function queue(jobs: TrainingJob[]): void {
+      trainingJobRepository.findAll.mockResolvedValue({
+        data: jobs,
+        pagination: { page: 1, pageSize: 50, total: jobs.length, totalPages: 1 },
+      });
+      trainingJobRepository.findById.mockImplementation((async (id: string) =>
+        jobs.find((j) => j.id === id) ?? null) as never);
+      trainingJobService.updateJobStatus.mockImplementation((async (id: string) =>
+        makeJob({ ...jobs.find((j) => j.id === id), status: 'running' })) as never);
+      trainingJobService.getJobDatasetsForJobs.mockResolvedValue(new Map() as never);
+      datasetRepository.findStoragePaths.mockImplementation((async (ids: string[]) =>
+        new Map(ids.filter((id) => STORAGE[id]).map((id) => [id, STORAGE[id]]))) as never);
+    }
+
+    // findAll is newest-first and the claim takes the oldest, so the LAST job
+    // in each list is the one a worker would get if nothing filtered it.
+    const plain = makeJob({ id: 'plain', datasetId: 'ds-plain', baseModel: 'diffusion' as TrainingJob['baseModel'] });
+    const node1 = makeJob({ id: 'node1', datasetId: 'ds-node1', baseModel: 'diffusion' as TrainingJob['baseModel'] });
+    const node2 = makeJob({ id: 'node2', datasetId: 'ds-node2', baseModel: 'diffusion' as TrainingJob['baseModel'] });
+
+    it('never goes to a standard worker, which still gets the ordinary job', async () => {
+      queue([plain, node1]);
+      const result = await trainingOrchestrator.claimNextPendingJob('old-worker', 'cuda');
+      expect(result?.id).toBe('plain');
+
+      queue([node1, node2]);
+      expect(await trainingOrchestrator.claimNextPendingJob('old-worker', 'cuda')).toBeNull();
+      // A standard worker that also trains diffusion is still not on the node.
+      expect(await trainingOrchestrator.claimNextPendingJob('old-worker', 'cuda', ['supervised'], [], ['diffusion'])).toBeNull();
+      expect(trainingJobService.updateJobStatus).toHaveBeenCalledTimes(1);
+    });
+
+    it('goes only to the worker on its own node', async () => {
+      queue([node1, plain, node2]);
+      const result = await trainingOrchestrator.claimNextPendingJob(
+        'gpu-node-1-dp', 'cuda', ['supervised'], [], ['diffusion'], 'gpu-node-1',
+      );
+      expect(result?.id).toBe('node1');
+    });
+
+    it('leaves a node worker idle when no job has its dataset on that node', async () => {
+      // Neither the ordinary job nor another node's job is something it can train.
+      queue([plain, node2]);
+      const result = await trainingOrchestrator.claimNextPendingJob(
+        'gpu-node-1-dp', 'cuda', ['supervised'], [], ['diffusion'], 'gpu-node-1',
+      );
+      expect(result).toBeNull();
+      expect(trainingJobService.updateJobStatus).not.toHaveBeenCalled();
+    });
+
+    it('keeps a dataset on a node this server does not know away from every worker', async () => {
+      const lost = makeJob({ id: 'lost', datasetId: 'ds-unknown', baseModel: 'diffusion' as TrainingJob['baseModel'] });
+      queue([lost]);
+      expect(await trainingOrchestrator.claimNextPendingJob('old-worker', 'cuda')).toBeNull();
+      expect(await trainingOrchestrator.claimNextPendingJob('gone-dp', 'cuda', ['supervised'], [], ['diffusion'], 'gone-node')).toBeNull();
+    });
+
+    it('looks past a full page of jobs for the other kind of worker, both ways', async () => {
+      // 60 pending, newest first: page 1 holds 50 jobs only one kind of worker can take,
+      // page 2 the 10 oldest, for the other kind.
+      const pages = (newest: (i: number) => TrainingJob, oldest: (i: number) => TrainingJob) => {
+        const all = [...Array.from({ length: 50 }, (_, i) => newest(i)), ...Array.from({ length: 10 }, (_, i) => oldest(i))];
+        queue(all);
+        trainingJobRepository.findAll.mockImplementation((async (params?: { page?: number; pageSize?: number }) => {
+          const page = params?.page ?? 1;
+          const size = params?.pageSize ?? 50;
+          return {
+            data: all.slice((page - 1) * size, page * size),
+            pagination: { page, pageSize: size, total: all.length, totalPages: Math.ceil(all.length / size) },
+          };
+        }) as never);
+      };
+      const dp = 'diffusion' as TrainingJob['baseModel'];
+
+      pages((i) => makeJob({ id: `node1-${i}`, datasetId: 'ds-node1', baseModel: dp }),
+        (i) => makeJob({ id: `plain-${i}`, datasetId: 'ds-plain', baseModel: dp }));
+      expect((await trainingOrchestrator.claimNextPendingJob('old-worker', 'cuda'))?.id).toBe('plain-9');
+
+      pages((i) => makeJob({ id: `plain-${i}`, datasetId: 'ds-plain', baseModel: dp }),
+        (i) => makeJob({ id: `node1-${i}`, datasetId: 'ds-node1', baseModel: dp }));
+      const onNode = await trainingOrchestrator.claimNextPendingJob(
+        'gpu-node-1-dp', 'cuda', ['supervised'], [], ['diffusion'], 'gpu-node-1',
+      );
+      expect(onNode?.id).toBe('node1-9');
+    });
+
+    it('routes a mixture by all of its members', async () => {
+      const sameNode = makeJob({ id: 'mix-same', datasetId: 'ds-node1', baseModel: 'diffusion' as TrainingJob['baseModel'] });
+      const mixed = makeJob({ id: 'mix-mixed', datasetId: 'ds-node1', baseModel: 'diffusion' as TrainingJob['baseModel'] });
+      queue([sameNode, mixed]);
+      trainingJobService.getJobDatasetsForJobs.mockResolvedValue(new Map([
+        ['mix-same', [{ datasetId: 'ds-node1' }, { datasetId: 'ds-node1b' }]],
+        ['mix-mixed', [{ datasetId: 'ds-node1' }, { datasetId: 'ds-plain' }]],
+      ]) as never);
+
+      // The node + object-store mixture can be trained nowhere; the all-node-1 one on node 1.
+      const onNode = await trainingOrchestrator.claimNextPendingJob(
+        'gpu-node-1-dp', 'cuda', ['supervised'], ['mixture'], ['diffusion'], 'gpu-node-1',
+      );
+      expect(onNode?.id).toBe('mix-same');
+      expect(await trainingOrchestrator.claimNextPendingJob('old-worker', 'cuda', ['supervised'], ['mixture'])).toBeNull();
+    });
+  });
+
   it('claims the oldest candidate and starts it', async () => {
     const newest = makeJob({ id: 'newest' });
     const oldest = makeJob({ id: 'oldest' });
@@ -652,6 +819,36 @@ describe('completeJob', () => {
     trainingJobRepository.findById.mockResolvedValue(null);
     const res = await trainingOrchestrator.completeJob(req);
     expect(res).toEqual({ job: null, modelVersionId: null });
+  });
+
+  it('answers a resent /complete with the model the first one registered', async () => {
+    trainingJobRepository.findById.mockResolvedValue(
+      makeJob({ status: 'completed', progress: 100, modelVersionId: 'mv1' } as Partial<TrainingJob>)
+    );
+    const events: unknown[] = [];
+    trainingOrchestrator.on('model:completed', (e) => events.push(e));
+
+    const res = await trainingOrchestrator.completeJob(req);
+
+    expect(res.modelVersionId).toBe('mv1');
+    expect(modelVersionRepository.create).not.toHaveBeenCalled();
+    expect(trainingJobService.updateJobStatus).not.toHaveBeenCalled();
+    expect(modelCheckpointRepository.attachToModelVersion).not.toHaveBeenCalled();
+    expect(events).toEqual([]);
+    trainingOrchestrator.removeAllListeners('model:completed');
+  });
+
+  it('registers one model when two /complete for the same job overlap', async () => {
+    trainingJobRepository.findById.mockResolvedValue(makeJob({ status: 'running' }));
+    trainingJobService.updateJobStatus.mockResolvedValue(makeJob({ status: 'completed', progress: 100 }));
+    datasetRepository.findById.mockResolvedValue(makeDataset({ skillId: 'skillX' }));
+    modelVersionRepository.create.mockResolvedValue({ id: 'mv1' } as never);
+
+    const [a, b] = await Promise.all([trainingOrchestrator.completeJob(req), trainingOrchestrator.completeJob(req)]);
+
+    expect(a.modelVersionId).toBe('mv1');
+    expect(b.modelVersionId).toBe('mv1');
+    expect(modelVersionRepository.create).toHaveBeenCalledTimes(1);
   });
 
   it('completes the job and creates a model version', async () => {
@@ -834,6 +1031,22 @@ describe('failJob', () => {
       { errorMessage: 'OOM' }
     );
   });
+
+  it.each(['completed', 'failed', 'cancelled'] as const)(
+    'leaves a job that is already %s as it is',
+    async (status) => {
+      trainingJobRepository.findById.mockResolvedValue(makeJob({ status }));
+      const events: unknown[] = [];
+      trainingOrchestrator.on('model:failed', (e) => events.push(e));
+
+      const res = await trainingOrchestrator.failJob({ jobId: 'job1', error: 'the node\'s training worker stopped' });
+
+      expect(res?.status).toBe(status);
+      expect(trainingJobService.updateJobStatus).not.toHaveBeenCalled();
+      expect(events).toEqual([]);
+      trainingOrchestrator.removeAllListeners('model:failed');
+    }
+  );
 
   it('records the last checkpoint when provided', async () => {
     const req: WorkerFailedRequest = {

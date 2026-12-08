@@ -25,6 +25,7 @@ straight to the agent.
 | **Cluster** (Helm or compose) | ingress, app nginx `:8080`, server `:3001`, Postgres, NATS, RustFS | HTTPS through the ingress. Every Service is ClusterIP. |
 | **Robot edge** (one LAN per robot) | robot-agent `:41243`, sidecars, state bridge on PC2, the G1 | The server and teleop clients dial `:41243` |
 | **GPU box** (separate repos) | vla-server `:8000`, GR00T policy, training-worker, twin-builder, Ollama | The agent dials vla-server. Workers poll the server. |
+| **DGX node** (`dgx-runner/`, TASK-515) | A storage node with `runner:` in the storage-node config. `rms-dgx`: Isaac Sim collect + eval jobs (tmux), the Diffusion Policy training worker; datasets and checkpoints stay on it | The server dials it over SSH. It opens no port; its worker reaches the server through a reverse tunnel. |
 | **Internet** | Gemini, OpenRouter, Hugging Face Hub, GHCR | Egress on 443 |
 
 ## How a robot joins and stays connected
@@ -130,6 +131,8 @@ Each row is one connection, listed from the side that opens it.
 | server → NATS | NATS JetStream | `:4222` (monitor `:8222`) | `jobs.training.>`, `jobs.dataset.>`, `synthetic.jobs.>`, KV |
 | server · workers → RustFS | S3 over HTTP | `:9000` (console `:9001`) | 8 buckets |
 | workers → server | HTTP poll | `/api/training/workers/*`, `/api/twin/workers/*` | Bearer `WORKER_API_TOKEN` |
+| server → DGX node | SSH | `:22`, `ssh <node> <runner bin> -`, the arguments (`start\|follow\|cancel …`) as one JSON line on stdin | the storage node's ssh entry and options (key auth, `BatchMode=yes`, no forwarding); one connection per running collect/eval job, outside the node's shared ControlMaster connection, which streams JSON lines and is re-opened with backoff when it drops (the job runs on in tmux). Contact sheets are read like any node file |
+| DGX worker → server | HTTP poll through an SSH reverse tunnel | node `127.0.0.1:13001` → server `:3001`, `/api/training/workers/*` | tunnel opened from the server side (`ssh -N -R 127.0.0.1:13001:127.0.0.1:3001 <node>`), bound to the node's loopback only; Bearer `WORKER_API_TOKEN`; claims with `nodeId` |
 | Prometheus → server | HTTP | `:3001 /metrics` | no auth |
 | **Robot edge** | | | |
 | agent → g1_sidecar | HTTP | `:8767 /state /arm /disarm /action /estop /estop/reset /cameras/* /record/* /loco/*` | `G1_WRITE_MODE=read_only` and `G1_LOCO_ENABLED=0` by default; no auth, so `arm_sdk` mode binds 127.0.0.1 only (`G1_SIDECAR_HOST` overrides) |
@@ -168,6 +171,7 @@ can drive the sim or the robot.
 | robot-agent → server | `Bearer NEODEM_SERVICE_TOKEN` (an `ndsa_` service token) | server |
 | server → agent's personal-data and lease routes | `Bearer AGENT_MEMORY_TOKEN`. Without it the agent answers loopback callers only. | agent |
 | Workers | `Bearer WORKER_API_TOKEN` | server |
+| server → DGX node | ssh key of the server's user (the storage node's `ssh` entry); no sudo on the node | the node's sshd |
 | Teleop socket | lease secret in the `bind` frame | agent, against the hash the server installed |
 | Unauthenticated | `/metrics`, `/.well-known/a2a`, `/api/config`, `/api/auth/*` | — |
 

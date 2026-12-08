@@ -756,6 +756,20 @@ export class DatasetRepository {
   }
 
   /**
+   * `storagePath` of each of `ids` that exists, in one query. The training
+   * claim reads it to send a job whose dataset stays on a storage node only to
+   * a worker on that node (TASK-515).
+   */
+  async findStoragePaths(ids: string[]): Promise<Map<string, string>> {
+    if (ids.length === 0) return new Map();
+    const rows = await prisma.dataset.findMany({
+      where: { id: { in: [...new Set(ids)] } },
+      select: { id: true, storagePath: true },
+    });
+    return new Map(rows.map((r) => [r.id, r.storagePath]));
+  }
+
+  /**
    * The tenant of a dataset row: `undefined` when there is no such row, `null`
    * when it has no tenant. Read before a delete so `dataset:deleted` can name
    * the tenant of a row that is gone by the time it is routed (TASK-375).
@@ -1280,6 +1294,10 @@ export class ModelVersionRepository {
       where.deploymentStatus = Array.isArray(params.deploymentStatus)
         ? { in: params.deploymentStatus }
         : params.deploymentStatus;
+    }
+
+    if (params.artifactUriPrefix) {
+      where.artifactUri = { startsWith: params.artifactUriPrefix };
     }
 
     return where;

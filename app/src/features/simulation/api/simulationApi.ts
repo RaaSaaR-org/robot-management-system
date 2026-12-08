@@ -35,7 +35,20 @@ const ENDPOINTS = {
   validationsBase: '/simulation/validations',
   frame: (jobId: string, filename: string) => `/simulation/jobs/${jobId}/frames/${filename}`,
   preview: (envId: string) => `/simulation/preview/${envId}`,
+  modelVersions: '/models/versions',
 } as const;
+
+/** The most DGX models the launch modal lists (the server's page-size cap). */
+const DGX_MODEL_PAGE_SIZE = 200;
+
+/** A registered model a DGX scene can evaluate (its weights live on the node). */
+export interface DgxModelOption {
+  id: string;
+  version: string;
+  name?: string | null;
+  artifactUri: string;
+  createdAt: string;
+}
 
 // ============================================================================
 // API MODULE
@@ -48,10 +61,27 @@ const ENDPOINTS = {
  * getSimBackendMode() and the UI badges read one shape.
  */
 function stampBackendMode(job: SimJob, mode?: 'mock' | 'real'): SimJob {
+  // A job that carries its own flag (a DGX run is real even when the server's
+  // local evaluator is the mock) keeps it over the envelope's default.
+  if (job.backendMode === 'mock' || job.backendMode === 'real') return job;
   return mode ? { ...job, backendMode: mode } : job;
 }
 
 export const simulationApi = {
+  /**
+   * Registered models whose artifact is stored on a DGX node (`dgx://…`),
+   * newest first. The server filters by prefix, so the newest 200 DGX models
+   * come back however many other models the registry holds.
+   */
+  async listDgxModels(): Promise<DgxModelOption[]> {
+    const response = await apiClient.get<{ modelVersions: DgxModelOption[] }>(ENDPOINTS.modelVersions, {
+      params: { artifactUriPrefix: 'dgx://', pageSize: DGX_MODEL_PAGE_SIZE },
+    });
+    return (response.data.modelVersions ?? [])
+      .filter((m) => typeof m.artifactUri === 'string' && m.artifactUri.startsWith('dgx://'))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  },
+
   /**
    * Submit a new simulation job
    */
@@ -170,6 +200,16 @@ export const simulationApi = {
    */
   getFrameUrl(jobId: string, filename: string): string {
     return `${API_BASE}${ENDPOINTS.frame(jobId, filename)}`;
+  },
+
+  /**
+   * Fetch a captured frame as a Blob and hand back an object URL. An `<img src>`
+   * cannot send the bearer token, so with auth on the plain URL is a 401; this
+   * goes through the API client instead. The caller revokes the URL when done.
+   */
+  async fetchFrameUrl(jobId: string, filename: string): Promise<string> {
+    const response = await apiClient.get<Blob>(ENDPOINTS.frame(jobId, filename), { responseType: 'blob' });
+    return URL.createObjectURL(response.data);
   },
 
   /**

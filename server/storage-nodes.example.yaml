@@ -22,6 +22,8 @@ nodes:
         maxDepth: 1                # raw episode sets (episode_*/ with DONE)
     # maxControlSessions: 4        # parallel listings/stats per node
     # maxStreamSessions: 4         # parallel file streams per node (sshd MaxSessions is 10)
+    # runner: true                 # the NeoDEM DGX runner is installed here (TASK-515, dgx-runner/):
+    #                              # Isaac collect/eval and the training worker; or { bin: ~/rms/bin/rms-dgx }
 
   # A second box: one more entry. Its data stays there.
   # - id: gpu-node-2

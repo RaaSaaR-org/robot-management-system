@@ -44,6 +44,7 @@ const BASE_MODEL_LABELS: Record<string, string> = {
   openvla: 'OpenVLA',
   groot: 'GR00T',
   groot_n1_7: 'GR00T N1.7',
+  diffusion: 'Diffusion Policy',
 };
 
 /**

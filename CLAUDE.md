@@ -83,8 +83,9 @@ cd app && npm run dev
 (server, app, robot-agent), the robot supervisor's typecheck + vitest
 (`robot-agent/supervisor`, needs a python with pyzmq for its stub children —
 `python3` here has it), the `sim_g1_dds` pytest suite, the curation +
-LeRobot-converter pytest suite, the hardware-sidecar pytest suite, and the
-Playwright UI tests. Every stage runs even when an earlier one fails, so one
+LeRobot-converter pytest suite, the hardware-sidecar pytest suite, the Isaac
+offline verifiers, the DGX runner's unittests (`dgx-runner/tests`, stdlib
+only), and the Playwright UI tests. Every stage runs even when an earlier one fails, so one
 invocation gives the whole picture.
 
 Three stages need their own interpreter, and **all three report as SKIPPED

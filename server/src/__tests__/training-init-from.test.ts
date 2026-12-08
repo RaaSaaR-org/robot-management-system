@@ -357,6 +357,7 @@ describe('a job with neither field set', () => {
       id: 'ds-apple',
       storagePath: 'a1b2/',
       lerobotVersion: 'v2.1',
+      nodeLocation: null,
     });
   });
 

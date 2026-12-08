@@ -39,7 +39,7 @@ describe.each(endpoints)('%s through createApp', (endpoint) => {
       .set('Authorization', `Bearer ${workerToken}`).send({ workerId: 'demo-worker' });
     expect(result.status).toBe(204);
     if (endpoint.includes('/training/')) {
-      expect(trainingOrchestrator.claimNextPendingJob).toHaveBeenCalledWith('demo-worker', undefined, ['supervised'], []);
+      expect(trainingOrchestrator.claimNextPendingJob).toHaveBeenCalledWith('demo-worker', undefined, ['supervised'], [], undefined, undefined);
     } else {
       expect(digitalTwinService.claimNextPendingJob).toHaveBeenCalledWith('demo-worker');
     }
