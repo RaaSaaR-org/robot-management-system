@@ -44,28 +44,44 @@ class UriTests(unittest.TestCase):
         self.assertEqual(rms.parse_node_uri(uri), Path("/home/u/runs/rms/train/x/final"))
         self.assertEqual(rms.node_uri("/home/u/datasets"), "dgx://dgx-test/datasets")
 
-    def test_other_spellings_still_resolve(self):
-        self.assertEqual(rms.node_uri("/opt/elsewhere/x"), "dgx://dgx-test/opt/elsewhere/x")
-        self.assertEqual(rms.parse_node_uri("dgx://dgx-test/opt/elsewhere/x"), Path("/opt/elsewhere/x"))
-        self.assertEqual(rms.parse_node_uri("dgx-test:/home/u/datasets/a"), Path("/home/u/datasets/a"))
-        self.assertIsNone(rms.parse_node_uri("other:/home/u/datasets/a"))
+    def test_only_the_root_relative_spelling_is_accepted(self):
+        with self.assertRaises(ValueError):
+            rms.node_uri("/opt/elsewhere/x")  # outside every root: the server could not read it
+        self.assertIsNone(rms.parse_node_uri("dgx://dgx-test/opt/elsewhere/x"))  # no root "opt"
+        self.assertIsNone(rms.parse_node_uri("dgx-test:/home/u/datasets/a"))
+        self.assertIsNone(rms.parse_node_uri("/home/u/datasets/a"))
         self.assertIsNone(rms.parse_node_uri("dgx://dgx-test/datasets/../../etc"))
+        self.assertIsNone(rms.parse_node_uri("dgx://dgx-test/datasets/a/./b"))
 
     def test_other_node_and_garbage_are_rejected(self):
-        self.assertIsNone(rms.parse_node_uri("dgx://other/home/u/x"))
+        self.assertIsNone(rms.parse_node_uri("dgx://other/datasets/x"))
         self.assertIsNone(rms.parse_node_uri("s3://bucket/x"))
         self.assertIsNone(rms.parse_node_uri("relative/path"))
         self.assertIsNone(rms.parse_node_uri(""))
 
-    def test_within_blocks_escape(self):
-        with tempfile.TemporaryDirectory() as d:
-            root = Path(d) / "data"
-            (root / "a").mkdir(parents=True)
-            (root / "a" / "f.jpg").write_bytes(b"x")
-            self.assertTrue(rms.within(root / "a" / "f.jpg", [root]))
-            self.assertFalse(rms.within(root / ".." / "etc", [root]))
-            os.symlink("/etc/hosts", root / "a" / "link")
-            self.assertFalse(rms.within(root / "a" / "link", [root]))
+    def test_data_and_runs_must_lie_inside_a_root(self):
+        saved = dict(rms.CFG)
+        try:
+            rms.CFG.update({"RMS_DATA": "/home/u/datasets/rms", "RMS_RUNS": "/home/u/runs/rms"})
+            self.assertIsNone(rms.roots_problem())
+            rms.CFG["RMS_RUNS"] = "/scratch/runs"
+            self.assertIn("RMS_RUNS", rms.roots_problem())
+        finally:
+            rms.CFG.clear()
+            rms.CFG.update(saved)
+
+
+class StdinArgsTests(unittest.TestCase):
+    def test_reads_one_json_array_of_arguments(self):
+        self.assertEqual(rms.argv_from_stdin(io.StringIO('["cancel", "eval", "--job", "e1"]\n')),
+                         ["cancel", "eval", "--job", "e1"])
+
+    def test_refuses_anything_else(self):
+        for line in ("cancel eval --job e1\n", '{"cmd": "info"}\n', "[]\n", '["info", 3]\n', ""):
+            with self.subTest(line=line):
+                self.assertIn("JSON array", rms.argv_from_stdin(io.StringIO(line)))
+        self.assertIn("cannot be sent", rms.argv_from_stdin(io.StringIO('["worker"]\n')))
+        self.assertIn("cannot be sent", rms.argv_from_stdin(io.StringIO('["_run", "eval", "/tmp"]\n')))
 
 
 class NameTests(unittest.TestCase):
@@ -256,6 +272,24 @@ class ReattachTests(TempNode):
                     self.assertEqual(rc, 1)
                 import shutil
                 shutil.rmtree(jd)
+
+    def test_the_server_sends_its_arguments_on_stdin(self):
+        self.ended_job("completed", {"metrics": {"successRate": 1.0}})
+        saved = sys.stdin
+        sys.stdin = io.StringIO(json.dumps(["start", "eval", "--job", "e1", "--follow", "--checkpoint",
+                                            "dgx://dgx-test/runs/x", "--starts", "2"]) + "\n")
+        try:
+            rc, lines = self.run_main(["-"])
+        finally:
+            sys.stdin = saved
+        self.assertEqual(rc, 0)
+        self.assertEqual(lines[-1]["metrics"], {"successRate": 1.0})
+
+    def test_start_refuses_a_config_whose_runs_are_outside_every_root(self):
+        rms.CFG["RMS_RUNS"] = str(self.root / "elsewhere")
+        rc, lines = self.run_main(["start", "collect", "--job", "c3", "--episodes", "2", "--name", "x"])
+        self.assertEqual(rc, 2)
+        self.assertIn("RMS_RUNS", lines[-1]["error"])
 
     def test_a_second_collect_is_refused_while_one_runs_on_the_node(self):
         orig = rms.tmux_sessions

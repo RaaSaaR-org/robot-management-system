@@ -1,10 +1,12 @@
 # DGX runner (`rms-dgx`)
 
-Runs NeoDEM's GPU stages on a DGX node that the server reaches over SSH. The node opens
-no port; the server starts jobs with `ssh <node> ~/rms/bin/rms-dgx …` and reads one JSON
-object per line. Everything stays on the node: datasets, checkpoints and renders are
-registered in NeoDEM by their `dgx://<node>/<root>/<rel>` URI (the storage-node spelling,
-see `docs/dgx-dataset-storage.md`) and never uploaded.
+Runs NeoDEM's GPU stages on a DGX node that the server reaches over SSH. The node is a
+storage node in the server's config (`docs/dgx-dataset-storage.md`) whose entry says
+`runner: true`. It opens no port; the server starts jobs with `ssh <node> ~/rms/bin/rms-dgx -`,
+using the storage node's ssh entry, writes the arguments to stdin as one JSON array (nothing
+it sends reaches the node's shell) and reads one JSON object per line. Everything stays on
+the node: datasets, checkpoints and renders are reported as `dgx://<node>/<root>/<rel>` URIs
+in one of `RMS_ROOTS` and read or registered through the storage-node layer, never uploaded.
 
 | Lifecycle stage | In NeoDEM | On the node |
 |---|---|---|
@@ -39,8 +41,10 @@ teacher) to `~/rms/sim` and the Diffusion Policy trainer (`POLICY_SRC`: `train_d
 `RMS_DATA` read-write and moves the trainer's frame cache under `RMS_CACHE`. It fails
 if the upstream scripts no longer match. The trainer runs in an existing venv
 (`RMS_POLICY_PY`, lerobot 0.7 + torch cu130). Settings: `~/rms/config.env`
-(see `config.env.example`); `RMS_ROOTS` must name the same roots as the node's entry in the
-server's storage-node config, so `dgx://` URIs mean the same directory on both sides.
+(see `config.env.example`). `RMS_NODE` is the node's id in the server's storage-node config
+and `RMS_ROOTS` names the same roots, so `dgx://` URIs mean the same directory on both sides;
+`RMS_DATA` and `RMS_RUNS` must lie inside a root, or the runner refuses to start a job (it
+could not name what it writes).
 
 ## Training worker
 
@@ -74,11 +78,13 @@ does not lose a trained model.
 
 ## Server side
 
-Set on the NeoDEM server: `DGX_RUNNER_HOST=<ssh alias with key auth>`,
-`DGX_RUNNER_NODE=<RMS_NODE>` (if different from the alias), `WORKER_API_TOKEN=…`.
-Configure the same machine as a storage node (`STORAGE_NODES_FILE`, roots `datasets` and
-`runs`) so its datasets can be browsed and trained in place. Without `DGX_RUNNER_HOST` the
-Isaac generator and the DGX scene are hidden. Collect and eval jobs run detached on the node.
+On the NeoDEM server, add `runner: true` (or `runner: { bin: <path> }`) to the node's entry
+in the storage-node config (`STORAGE_NODES_FILE`, roots `datasets` and `runs`), and set
+`WORKER_API_TOKEN`. There is no other DGX setting: the node's id, ssh entry and roots are
+the storage node's. Without a node with a runner the Isaac generator and the DGX scene are
+hidden. Collect runs on the first node with a runner; an evaluation runs on the node that
+holds the model's checkpoint, and its contact sheets are read like any other node file.
+Collect and eval jobs run detached on the node.
 When the server's SSH connection drops it starts the same job id again with bounded backoff
 (about ten minutes) and the runner re-attaches; a job is failed only when that does not
 work. A job that ended in the meantime (completed, failed or cancelled) replays its result
@@ -91,8 +97,9 @@ the first still runs.
 ```bash
 rms-dgx info                                            # health line
 rms-dgx start collect --job j1 --episodes 4 --name my-set --follow
-rms-dgx start eval --job e1 --checkpoint dgx://gpu-node-1/…/final --starts 4 --follow
+rms-dgx start eval --job e1 --checkpoint dgx://gpu-node-1/runs/rms/train/…/final --starts 4 --follow
 rms-dgx status eval --job e1 ; rms-dgx cancel eval --job e1
+echo '["status","eval","--job","e1"]' | rms-dgx -      # how the server calls it
 ```
 
 Job state: `~/runs/rms/jobs/<kind>-<id>/{params,status,result}.json`. Datasets:

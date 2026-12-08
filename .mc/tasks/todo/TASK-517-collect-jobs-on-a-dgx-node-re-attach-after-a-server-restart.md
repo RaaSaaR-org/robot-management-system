@@ -54,17 +54,18 @@ criteria.
   settled; registration must not create a second row for the same `storagePath`.
 
 ### Server
-- Persist isaac-teacher jobs (id, mode, episodes, dataset name, createdAt, status,
-  progress, phase, datasetId) so they outlive the process: a small Prisma model, or a JSON
+- Persist isaac-teacher jobs (id, mode, episodes, dataset name, the runner node's id,
+  createdAt, status, progress, phase, datasetId) so they outlive the process: a small Prisma model, or a JSON
   state file under the server's data directory if a migration is not wanted. Only the
   `remote: 'dgx'` mode needs it; local generator modes die with the server and stay
   in-memory.
 - On boot, load non-terminal isaac-teacher jobs back into `jobs` and call the same follow
-  path as `runOnDgx()` with the same job id and name; the runner re-attaches or replays.
+  path as `runOnDgx()` with the same job id, name and node; the runner re-attaches or replays.
   The one-at-a-time check (`busy`) must count a re-attached job.
 - On a `completed` result, register the dataset unless a Dataset with that `storagePath`
   already exists (the storage-node scan got there first); then link `datasetId` to it.
-- Without `DGX_RUNNER_HOST` on boot, mark the persisted jobs failed with a clear reason.
+- When that node is no longer a storage node with `runner` on boot, mark its persisted jobs
+  failed with a clear reason.
 
 **Key files**
 - `server/src/services/CosmosSyntheticService.ts`

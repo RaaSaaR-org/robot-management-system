@@ -399,7 +399,7 @@ function ConfigureView({
               {mode === 'forward-dynamics'
                 ? 'server/curation/cosmos3_synth.py'
                 : mode === 'isaac-teacher'
-                  ? 'DGX_RUNNER_HOST (no DGX node configured)'
+                  ? 'runner: on a storage node (no DGX node with the runner is configured)'
                   : 'server/curation/neural_traj/'}
             </AdminCode>.
           </AdminHint>

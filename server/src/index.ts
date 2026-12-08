@@ -55,6 +55,7 @@ import { assertComplianceKeyUsable } from './security/encryption.js';
 import { huggingFaceImportService } from './services/HuggingFaceImportService.js';
 import { storageNodeService } from './services/StorageNodeService.js';
 import { dgxRunnerClient } from './services/dgx/DgxRunnerClient.js';
+import { simulationService } from './services/SimulationService.js';
 
 const PORT = process.env.PORT || 3001;
 
@@ -244,6 +245,8 @@ async function main() {
   // read over SSH. Declared in STORAGE_NODES_FILE / STORAGE_NODES; none is fine.
   storageNodeService.configure();
   storageNodeService.start(); // periodic scan + auto-register (STORAGE_NODE_SCAN_INTERVAL_MIN)
+  // DGX evaluations kept running on their node while the server was down (TASK-515).
+  void simulationService.resumeDgxJobs();
 
   await recoverInterruptedDatasetWork();
   // Uploads nobody has sent to for DATASET_UPLOAD_IDLE_MINUTES are removed (TASK-480).

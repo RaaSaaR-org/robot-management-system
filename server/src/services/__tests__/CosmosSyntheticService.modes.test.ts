@@ -59,6 +59,8 @@ import {
   ServiceError,
   type SyntheticGeneratorMode,
 } from '../CosmosSyntheticService.js';
+import { storageNodeService } from '../StorageNodeService.js';
+import { parseStorageNodes } from '../../storage/nodes/nodeConfig.js';
 import { datasetService } from '../DatasetService.js';
 
 describe('TASK-182: generator mode configs', () => {
@@ -205,20 +207,20 @@ describe('TASK-182: getConfig() mode list', () => {
     expect(nt.available).toBe(true);
   });
 
-  it('reports the Isaac teacher available only while a DGX node is configured', () => {
-    const before = process.env.DGX_RUNNER_HOST;
+  it('reports the Isaac teacher available only while a storage node declares a runner', () => {
+    const node = { id: 'gpu-node-1', ssh: 'gpu-node-1', roots: { datasets: '/home/u/datasets', runs: '/home/u/runs' } };
+    const before = { nodes: [...storageNodeService.nodes], errors: [...storageNodeService.configErrors], source: null };
     try {
-      delete process.env.DGX_RUNNER_HOST;
+      storageNodeService.configure({ ...parseStorageNodes({ nodes: [node] }), source: 'test' });
       expect(cosmosSyntheticService.getConfig().modes.find((m) => m.id === 'isaac-teacher')!.available).toBe(false);
-      expect(() => cosmosSyntheticService.generate({ episodes: 2, mode: 'isaac-teacher' })).toThrow(/DGX_RUNNER_HOST/);
-      process.env.DGX_RUNNER_HOST = 'dgx-test';
+      expect(() => cosmosSyntheticService.generate({ episodes: 2, mode: 'isaac-teacher' })).toThrow(/runner/);
+      storageNodeService.configure({ ...parseStorageNodes({ nodes: [{ ...node, runner: true }] }), source: 'test' });
       const isaac = cosmosSyntheticService.getConfig().modes.find((m) => m.id === 'isaac-teacher')!;
       expect(isaac.available).toBe(true);
       expect(isaac.requiresToken).toBe(false);
       expect(isaac.embodiment).toBe('Unitree_G1_Dex3');
     } finally {
-      if (before === undefined) delete process.env.DGX_RUNNER_HOST;
-      else process.env.DGX_RUNNER_HOST = before;
+      storageNodeService.configure(before);
     }
   });
 

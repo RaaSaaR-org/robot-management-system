@@ -185,6 +185,14 @@ Each entry takes:
 - `scan`: a list of `{path, maxDepth (≤6, default 3), autoRegister, robotType?}`.
   The default is one entry per root, without auto-register.
 - `maxControlSessions` and `maxStreamSessions`: default 4 each.
+- `runner`: `true` or `{bin}` (default `~/rms/bin/rms-dgx`) when the NeoDEM
+  DGX runner is installed on the node (`dgx-runner/`, TASK-515). The server
+  then runs its Isaac collect and eval jobs there over the same `ssh` entry
+  (`ssh <node> <bin> -`, the arguments as one JSON line on stdin), each on its
+  own connection outside the multiplexed one, and reads the files the runner
+  reports (`dgx://<node>/<root>/<rel>`) like any other node file. Collect runs
+  on the first node with a runner; an evaluation runs on the node that holds
+  the model's checkpoint.
 
 A root may not be `/`, a home directory, or a parent such as `/var`, `/opt`,
 `/mnt` or `/tmp` itself; use a directory inside it. It may not be in or under

@@ -50,12 +50,26 @@ export interface StorageNodeSsh {
   identityFile?: string;
 }
 
+/**
+ * The NeoDEM runner installed on a node (`dgx-runner/`, TASK-515): Isaac Sim
+ * collect and eval jobs and the training worker run there. The server starts
+ * jobs with `ssh <node> <bin> -` and the runner's arguments on stdin.
+ */
+export interface StorageNodeRunner {
+  /** Runner path on the node; a leading `~/` is the node user's home. */
+  bin: string;
+}
+
+export const DEFAULT_RUNNER_BIN = '~/rms/bin/rms-dgx';
+
 export interface StorageNodeConfig {
   id: string;
   label: string;
   ssh: StorageNodeSsh;
   /** Interpreter on the node; stdlib only, 3.8 or newer. */
   python: string;
+  /** Set when the node runs the DGX runner (`runner: true` or `{ bin }`). */
+  runner?: StorageNodeRunner;
   roots: StorageRoot[];
   scan: ScanTarget[];
   /** Concurrent SSH sessions for metadata calls and for byte streams; together below sshd's MaxSessions (10). */
@@ -77,6 +91,8 @@ const ROOT_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 const SSH_HOST_PATTERN = /^[A-Za-z0-9_.][A-Za-z0-9_.:%-]{0,252}$/;
 const SSH_USER_PATTERN = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/;
 const PYTHON_PATTERN = /^[A-Za-z0-9_./-]{1,128}$/;
+/** A path the node's shell runs as is: `~/…` or a plain path, nothing a shell would interpret. */
+const RUNNER_BIN_PATTERN = /^(~\/)?[A-Za-z0-9_./-]{1,200}$/;
 
 /**
  * Directories that must never be a root themselves, though a directory inside
@@ -164,6 +180,18 @@ export function parseNodeEntry(raw: unknown, index: number): StorageNodeConfig |
   const python = typeof entry.python === 'string' ? entry.python.trim() : 'python3';
   if (!PYTHON_PATTERN.test(python)) return `${id}: python must be a command name or path`;
 
+  let runner: StorageNodeRunner | undefined;
+  if (entry.runner === true) {
+    runner = { bin: DEFAULT_RUNNER_BIN };
+  } else if (entry.runner !== undefined && entry.runner !== false && entry.runner !== null) {
+    const r = asRecord(entry.runner);
+    const bin = r && r.bin !== undefined ? (typeof r.bin === 'string' ? r.bin.trim() : '') : DEFAULT_RUNNER_BIN;
+    if (!r || !RUNNER_BIN_PATTERN.test(bin) || bin.split('/').includes('..')) {
+      return `${id}: runner must be true or { bin: <path on the node> }`;
+    }
+    runner = { bin };
+  }
+
   // roots: { name: path } or [{ name, path }]
   const roots: StorageRoot[] = [];
   const rawRoots = entry.roots;
@@ -209,6 +237,7 @@ export function parseNodeEntry(raw: unknown, index: number): StorageNodeConfig |
     scan,
     maxControlSessions: positiveInt(entry.maxControlSessions, 4, 8),
     maxStreamSessions: positiveInt(entry.maxStreamSessions, 4, 8),
+    ...(runner ? { runner } : {}),
   };
 }
 

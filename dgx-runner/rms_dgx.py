@@ -16,6 +16,10 @@ connection does not kill them. ``start --follow`` / ``follow`` print one JSON ob
 line on stdout (``{"type": "progress", ...}`` ... ``{"type": "result", ...}``), which is
 what the server parses. Containers and sessions all carry the ``rms-`` prefix.
 
+The server runs ``rms-dgx -`` and writes the arguments to stdin as one JSON array, so
+nothing it sends passes through the node's shell. Every file it reports is a
+``dgx://<node>/<root>/<rel>`` URI in one of RMS_ROOTS (the storage-node spelling).
+
 Configuration: ``~/rms/config.env`` (KEY=VALUE, see README). Nothing here writes outside
 RMS_DATA and RMS_RUNS.
 """
@@ -134,7 +138,8 @@ def roots() -> dict[str, Path]:
 
 def node_uri(path: Path | str) -> str:
     """``dgx://<node>/<root>/<rel>`` - how the server names a file on this node (the
-    storage-node spelling). A path outside every root falls back to the absolute path."""
+    storage-node spelling, longest matching root). A path outside every root has no such
+    name and raises ValueError: the server could not read it."""
     p = Path(path)
     best = None
     for name, root in roots().items():
@@ -145,50 +150,36 @@ def node_uri(path: Path | str) -> str:
         if best is None or len(str(root)) > len(str(best[1])):
             best = (name, root, rel)
     if best is None:
-        return f"dgx://{CFG['RMS_NODE']}{p}"
+        raise ValueError(f"{p} is outside every root in RMS_ROOTS ({CFG['RMS_ROOTS']})")
     rel = str(best[2])
     return f"dgx://{CFG['RMS_NODE']}/{best[0]}" + ("" if rel == "." else f"/{rel}")
 
 
-def parse_node_uri(uri: str, node: str | None = None) -> Path | None:
-    """Local path of a ``dgx://<node>/<root>/<rel>`` URI (also ``dgx://<node>/<abs path>``,
-    ``<node>:/<abs path>`` or a plain absolute path); None if it names another node,
-    escapes its root or is not a path."""
-    if not uri:
+def parse_node_uri(uri: str) -> Path | None:
+    """Local path of a ``dgx://<node>/<root>/<rel>`` URI; None if it names another node or
+    a root this node does not have, or climbs out of its root."""
+    if not uri or not uri.startswith("dgx://"):
         return None
-    me = node or CFG["RMS_NODE"]
-    if uri.startswith("dgx://"):
-        rest = uri[len("dgx://"):]
-        host, sep, p = rest.partition("/")
-        if not sep or host != me:
-            return None
-        first, _, rel = p.partition("/")
-        named = roots()
-        if first in named:
-            if any(part == ".." for part in rel.split("/")):
-                return None
-            return named[first] / rel if rel else named[first]
-        return Path("/" + p)
-    m = re.match(r"^([A-Za-z0-9][A-Za-z0-9-]*):(/.*)$", uri)
-    if m:
-        return Path(m.group(2)) if m.group(1) == me else None
-    if uri.startswith("/"):
-        return Path(uri)
-    return None
+    host, sep, p = uri[len("dgx://"):].partition("/")
+    if not sep or host != CFG["RMS_NODE"]:
+        return None
+    first, _, rel = p.partition("/")
+    named = roots()
+    if first not in named or any(part in ("..", ".") for part in rel.split("/") if part):
+        return None
+    return named[first] / rel if rel else named[first]
 
 
-def within(path: Path, roots: list[Path]) -> bool:
-    try:
-        rp = path.resolve()
-    except OSError:
-        return False
-    for r in roots:
+def roots_problem() -> str | None:
+    """Why this node's config cannot name its own files, or None. RMS_DATA and RMS_RUNS
+    must lie inside a root, or a dataset, checkpoint or render could not be reported."""
+    for key in ("RMS_DATA", "RMS_RUNS"):
         try:
-            rp.relative_to(r.resolve())
-            return True
+            node_uri(Path(CFG[key]))
         except ValueError:
-            continue
-    return False
+            return (f"{key}={CFG[key]} is outside every root in RMS_ROOTS ({CFG['RMS_ROOTS']}); "
+                    "use the roots of this node's entry in the server's storage-node config")
+    return None
 
 
 def eval_metrics(summary: dict, rows: list[dict], max_steps: int) -> dict:
@@ -436,7 +427,7 @@ def run_eval(jd: Path) -> int:
     for s in sheets:
         m = re.match(r"u(\d+)\.jpg$", s.name)
         if m:
-            frames.append({"episode": int(m.group(1)), "step": 0, "file": s.name, "path": str(s)})
+            frames.append({"episode": int(m.group(1)), "step": 0, "file": s.name, "uri": node_uri(s)})
     modes = failure_modes_by_unit(summary)
     result = {
         "metrics": eval_metrics(summary, rows, max_steps),
@@ -469,7 +460,7 @@ def eval_rows(run: Path) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
-# CLI: start / follow / status / cancel / fetch
+# CLI: start / follow / status / cancel
 # ---------------------------------------------------------------------------
 
 def cmd_start(a) -> int:
@@ -477,6 +468,9 @@ def cmd_start(a) -> int:
         return die(f"unknown kind {a.kind}")
     if not JOB_ID_RE.match(a.job):
         return die("invalid job id")
+    problem = roots_problem()
+    if problem:
+        return die(problem)
     jd = job_dir(a.kind, a.job)
     sess = session_name(a.kind, a.job)
     st = read_json(jd / "status.json")
@@ -586,15 +580,6 @@ def cmd_cancel(a) -> int:
         if st.get("status") not in TERMINAL:
             set_status(jd, status="cancelled", phase="Cancelled")
     emit({"type": "cancelled", "job": a.job})
-    return 0
-
-
-def cmd_fetch(a) -> int:
-    p = parse_node_uri(a.uri) if a.uri.startswith("dgx://") else Path(a.uri)
-    if p is None or not p.is_absolute() or not within(p, [data_root(), runs_root()]) or not p.is_file():
-        return die("not a file under the runner's data or runs directory")
-    with open(p, "rb") as fh:
-        shutil.copyfileobj(fh, sys.stdout.buffer)
     return 0
 
 
@@ -823,6 +808,10 @@ def cmd_worker(a) -> int:
     tf = Path(CFG["RMS_TOKEN_FILE"]).expanduser()
     if not token and tf.exists():
         token = tf.read_text().strip()
+    problem = roots_problem()
+    if problem:
+        log(problem)
+        return 2
     api = Api(a.server or CFG["RMS_SERVER_URL"], token)
     worker_id = a.worker_id or f"{CFG['RMS_NODE']}-dp"
     device = "cuda (DGX GB10)"
@@ -874,7 +863,7 @@ def cmd_worker(a) -> int:
 def dataset_local_path(ds: dict) -> Path | None:
     """The claimed dataset's directory here. The server resolves a storage-node URI with
     its node config and sends ``nodeLocation`` {nodeId, path}; that wins when it names
-    this node. Older servers send only ``storagePath``, which is parsed with RMS_ROOTS."""
+    this node. Without it, ``storagePath`` is parsed with RMS_ROOTS."""
     loc = ds.get("nodeLocation") or {}
     if isinstance(loc, dict) and loc.get("path"):
         if loc.get("nodeId") != CFG["RMS_NODE"]:
@@ -1008,7 +997,32 @@ def _watch_and_finish(api, jid, proc, log_path, total, lr, t0, worker_id, device
 
 # ---------------------------------------------------------------------------
 
+# Commands the server may send on stdin (``rms-dgx -``); ``_run`` and ``worker`` are local.
+STDIN_COMMANDS = ("start", "follow", "status", "cancel", "info")
+
+
+def argv_from_stdin(stream=None) -> list[str] | str:
+    """The arguments of ``rms-dgx -``: one JSON array of strings on the first stdin line.
+    Returns the list, or why it was refused."""
+    line = (stream or sys.stdin).readline(65536)
+    try:
+        argv = json.loads(line)
+    except ValueError:
+        return "stdin is not a JSON array of arguments"
+    if (not isinstance(argv, list) or not argv or len(argv) > 64
+            or not all(isinstance(x, str) and len(x) <= 4096 for x in argv)):
+        return "stdin is not a JSON array of arguments"
+    if argv[0] not in STDIN_COMMANDS:
+        return f"command {argv[0]!r} cannot be sent on stdin"
+    return argv
+
+
 def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv == ["-"]:
+        argv = argv_from_stdin()
+        if isinstance(argv, str):
+            return die(argv)
     ap = argparse.ArgumentParser(prog="rms-dgx")
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("start")
@@ -1029,8 +1043,6 @@ def main(argv=None) -> int:
     r = sub.add_parser("_run")
     r.add_argument("kind", choices=KINDS)
     r.add_argument("jobdir")
-    f = sub.add_parser("fetch")
-    f.add_argument("uri")
     sub.add_parser("info")
     w = sub.add_parser("worker")
     w.add_argument("--server", default="")
@@ -1041,7 +1053,7 @@ def main(argv=None) -> int:
     if getattr(a, "job", None) and not JOB_ID_RE.match(a.job):
         return die("invalid job id")
     return {"start": cmd_start, "follow": cmd_follow, "status": cmd_status, "cancel": cmd_cancel,
-            "_run": cmd_run, "fetch": cmd_fetch, "info": cmd_info, "worker": cmd_worker}[a.cmd](a)
+            "_run": cmd_run, "info": cmd_info, "worker": cmd_worker}[a.cmd](a)
 
 
 if __name__ == "__main__":

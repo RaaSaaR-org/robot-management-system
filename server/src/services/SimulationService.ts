@@ -43,11 +43,13 @@ import type { ModelVersion } from '../types/vla.types.js';
 import { MULTI_TENANCY_ENABLED, DEFAULT_TENANT_ID } from '../config/features.js';
 import {
   dgxRunnerClient,
-  parseDgxUri,
   DETACHED_STATUS,
   type DgxRunHandle,
   type DgxRunnerEvent,
+  type RunnerNode,
 } from './dgx/DgxRunnerClient.js';
+import { storageNodeService } from './StorageNodeService.js';
+import { formatNodeUri, parseNodeStoragePath } from '../storage/nodes/nodeUri.js';
 import { experimentRepository } from '../repositories/ExperimentRepository.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -120,6 +122,9 @@ export interface SimEnvironment {
 
 /** The DGX node's Isaac task, evaluated through the runner's `eval` job. */
 export const DGX_ISAAC_ENV_ID = 'isaac_g1_door_dgx';
+
+/** Largest contact sheet read off a node (one JPEG per rollout). */
+const MAX_FRAME_BYTES = 16 * 1024 * 1024;
 
 export interface SimToRealComparison {
   modelId: string;
@@ -391,7 +396,9 @@ export class SimulationService extends EventEmitter {
   private timers: Map<string, ReturnType<typeof setInterval>> = new Map();
   private processes: Map<string, ChildProcess> = new Map();
   /** DGX runs being followed over SSH (they re-attach on their own after a lost connection). */
-  private dgxRuns: Map<string, DgxRunHandle> = new Map();
+  private dgxRuns: Map<string, { handle: DgxRunHandle; node: RunnerNode }> = new Map();
+  /** The initial load from the database (DGX re-attach waits for it). */
+  private readonly loaded: Promise<void>;
 
   private constructor() {
     super();
@@ -399,7 +406,7 @@ export class SimulationService extends EventEmitter {
     // queued/running entries as failed (their processes died with the
     // previous server). Any requests that arrive before this finishes
     // will still work — they just query the DB directly on cache miss.
-    void this.loadFromDatabase();
+    this.loaded = this.loadFromDatabase();
     // Seed the built-in scenes into the SimScene registry (idempotent).
     void this.seedBuiltinScenes();
   }
@@ -414,9 +421,9 @@ export class SimulationService extends EventEmitter {
   private async loadFromDatabase(): Promise<void> {
     try {
       // A DGX job keeps running on the node when this server restarts (it is a
-      // detached session there), so it is re-attached rather than failed.
-      const remote = dgxRunnerClient.isConfigured() ? [DGX_ISAAC_ENV_ID] : [];
-      const failed = await simulationJobRepository.markFailedOnBoot(remote);
+      // detached session there): `resumeDgxJobs` re-attaches it once the
+      // storage nodes are configured, rather than it being failed here.
+      const failed = await simulationJobRepository.markFailedOnBoot([DGX_ISAAC_ENV_ID]);
       if (failed > 0) {
         console.log(`[SimulationService] Marked ${failed} orphaned job(s) as failed (server restart)`);
       }
@@ -425,16 +432,25 @@ export class SimulationService extends EventEmitter {
         this.jobs.set(job.jobId, job);
       }
       console.log(`[SimulationService] Loaded ${jobs.length} job(s) from database`);
-      for (const job of jobs) {
-        if (remote.includes(job.environment) && (job.status === 'running' || job.status === 'queued')) {
-          console.log(`[SimulationService] Re-attaching to DGX job ${job.jobId}`);
-          void this.startDgxJobProgression(job.jobId).catch((err) =>
-            console.error(`[SimulationService] Re-attaching to ${job.jobId} failed:`, err)
-          );
-        }
-      }
     } catch (err) {
       console.error('[SimulationService] Failed to load jobs from database:', err);
+    }
+  }
+
+  /**
+   * Re-attach to the DGX runs that were running when the server last stopped.
+   * Called at start, after the storage nodes are configured (a run belongs to
+   * the runner on its model's node); without one, such a run fails.
+   */
+  async resumeDgxJobs(): Promise<void> {
+    await this.loaded;
+    for (const job of this.jobs.values()) {
+      if (job.environment !== DGX_ISAAC_ENV_ID || (job.status !== 'running' && job.status !== 'queued')) continue;
+      if (this.dgxRuns.has(job.jobId)) continue;
+      console.log(`[SimulationService] Re-attaching to DGX job ${job.jobId}`);
+      void this.startDgxJobProgression(job.jobId).catch((err) =>
+        console.error(`[SimulationService] Re-attaching to ${job.jobId} failed:`, err)
+      );
     }
   }
 
@@ -626,10 +642,13 @@ export class SimulationService extends EventEmitter {
       this.processes.delete(jobId);
     }
     // A DGX job keeps running on the node unless it is told to stop.
-    if (this.isDgxJob(job)) {
-      this.dgxRuns.get(jobId)?.stop();
+    const dgxRun = this.dgxRuns.get(jobId);
+    if (dgxRun) {
+      dgxRun.handle.stop();
       this.dgxRuns.delete(jobId);
-      void dgxRunnerClient.cancel('eval', jobId);
+      void dgxRunnerClient.cancel(dgxRun.node, 'eval', jobId);
+    } else if (this.isDgxJob(job)) {
+      void this.cancelDgxRunOnItsNode(job);
     }
 
     job.status = 'failed';
@@ -670,7 +689,10 @@ export class SimulationService extends EventEmitter {
    */
   private async seedBuiltinScenes(): Promise<void> {
     try {
-      for (const env of AVAILABLE_ENVIRONMENTS.filter(envAvailable)) {
+      // Every built-in, the DGX one too: this runs at import, before the
+      // storage nodes are configured, and getAvailableScenes hides a scene
+      // whose runner is missing at request time.
+      for (const env of AVAILABLE_ENVIRONMENTS) {
         await simSceneRepository.upsertBuiltin({
           builtinEnvId: env.id,
           name: env.name,
@@ -770,36 +792,50 @@ export class SimulationService extends EventEmitter {
   // ==========================================================================
 
   /** A job whose environment runs on the DGX node. */
+  /**
+   * Cancel a DGX run the server is not following (yet): one from before a
+   * restart that has not been re-attached. It runs on its model's node.
+   */
+  private async cancelDgxRunOnItsNode(job: SimJob): Promise<void> {
+    const modelVersion = await modelVersionRepository.findById(job.modelId).catch(() => null);
+    const where = modelVersion?.artifactUri ? dgxRunnerClient.locate(modelVersion.artifactUri) : null;
+    if (where && typeof where !== 'string') await dgxRunnerClient.cancel(where.node, 'eval', job.jobId);
+  }
+
   private isDgxJob(job: SimJob): boolean {
     return AVAILABLE_ENVIRONMENTS.find((e) => e.id === job.environment)?.runner === 'dgx';
   }
 
   /**
-   * Closed-loop evaluation on the DGX node (Isaac Sim): the model's checkpoint
-   * must already live on the node (`dgx://<node>/…`, which is where the DGX
-   * training worker registers it). The runner reports progress lines and a
-   * result with per-rollout rows and one head-camera contact sheet per
-   * rollout; the sheets are copied here so the Frames tab can show them, and
-   * every rollout becomes an EvaluationEpisode (source 'sim') of the model.
+   * Closed-loop evaluation on a DGX node (Isaac Sim): the model's checkpoint
+   * must live on a storage node that runs the runner (`dgx://<node>/<root>/…`,
+   * which is where that node's training worker registers it), and the run
+   * happens there. The runner reports progress lines and a result with
+   * per-rollout rows and one head-camera contact sheet per rollout; the sheets
+   * are read through the storage node and kept here so the Frames tab can show
+   * them, and every rollout becomes an EvaluationEpisode (source 'sim').
    */
   private async startDgxJobProgression(jobId: string): Promise<void> {
     const job = this.jobs.get(jobId);
     if (!job) return;
     if (!dgxRunnerClient.isConfigured()) {
-      return this.failJob(jobId, job, 'No DGX node is configured on this server (DGX_RUNNER_HOST)');
+      return this.failJob(jobId, job, 'No storage node with a DGX runner is configured on this server (runner: in STORAGE_NODES_FILE)');
     }
     const modelVersion = await modelVersionRepository.findById(job.modelId).catch(() => null);
-    const checkpoint = modelVersion?.artifactUri ?? null;
-    if (!modelVersion || !checkpoint || !dgxRunnerClient.ownsUri(checkpoint)) {
+    if (job.status !== 'queued' && job.status !== 'running') return; // cancelled meanwhile
+    const where = modelVersion?.artifactUri ? dgxRunnerClient.locate(modelVersion.artifactUri) : null;
+    if (!modelVersion || !where || typeof where === 'string') {
       return this.failJob(
         jobId,
         job,
         modelVersion
-          ? `Model ${modelVersion.version} is not stored on the DGX node (artifact ${checkpoint ?? 'none'}); ` +
+          ? `Model ${modelVersion.version} is not stored on a DGX node with a runner ` +
+              `(artifact ${modelVersion.artifactUri ?? 'none'}${typeof where === 'string' ? `: ${where}` : ''}); ` +
               'evaluate a model trained there'
           : `Model version ${job.modelId} not found — pick a registered model`
       );
     }
+    const { node, location } = where;
 
     const framesDir = jobFramesDir(jobId);
     mkdirSync(framesDir, { recursive: true });
@@ -814,9 +850,10 @@ export class SimulationService extends EventEmitter {
     const profile = getEvalProfileForEnvironment(job.environment);
     const startedAt = new Date();
     const handle = dgxRunnerClient.startFollow(
+      node,
       'eval',
       jobId,
-      ['--checkpoint', checkpoint, '--starts', String(job.rolloutCount), '--max-steps', String(profile.maxSteps)],
+      ['--checkpoint', formatNodeUri(location), '--starts', String(job.rolloutCount), '--max-steps', String(profile.maxSteps)],
       (event) => {
         const current = this.jobs.get(jobId);
         if (!current || current.status !== 'running' || event.type !== 'progress') return;
@@ -824,9 +861,9 @@ export class SimulationService extends EventEmitter {
         current.updatedAt = new Date();
       }
     );
-    this.dgxRuns.set(jobId, handle);
+    this.dgxRuns.set(jobId, { handle, node });
     const result = await handle.done;
-    if (this.dgxRuns.get(jobId) === handle) this.dgxRuns.delete(jobId);
+    if (this.dgxRuns.get(jobId)?.handle === handle) this.dgxRuns.delete(jobId);
     // Cancelled here, or the server is shutting down: the job is still running
     // on the node (or was cancelled there) and a restart re-attaches to it, so
     // nothing is recorded.
@@ -836,13 +873,14 @@ export class SimulationService extends EventEmitter {
     if (result.status !== 'completed') {
       return this.failJob(jobId, current, String(result.error ?? 'evaluation failed on the DGX node'));
     }
-    await this.completeDgxJob(jobId, current, result, modelVersion.id, profile.task, startedAt);
+    await this.completeDgxJob(jobId, current, result, node, modelVersion.id, profile.task, startedAt);
   }
 
   private async completeDgxJob(
     jobId: string,
     job: SimJob,
     result: DgxRunnerEvent,
+    node: RunnerNode,
     modelVersionId: string,
     fallbackTask: string,
     startedAt: Date
@@ -852,19 +890,23 @@ export class SimulationService extends EventEmitter {
     // environment's profile only when an older runner reports none.
     const taskPrompt = typeof result.task === 'string' && result.task.trim() ? result.task.trim() : fallbackTask;
     const frameRows = Array.isArray(result.frames)
-      ? (result.frames as Array<{ episode: number; step: number; file: string; path: string }>)
+      ? (result.frames as Array<{ episode: number; step: number; file: string; uri: string }>)
       : [];
     const frames: SimFrame[] = [];
     for (const f of frameRows) {
       const file = path.basename(String(f.file));
       if (!/^[A-Za-z0-9_.-]+\.(jpg|png)$/.test(file)) continue;
+      // A contact sheet is a file in one of the node's roots, read like any other node file.
+      const location = parseNodeStoragePath(typeof f.uri === 'string' ? f.uri : null, [node]);
+      if (!location || typeof location === 'string') {
+        console.error(`[SimulationService] Frame ${file} of ${jobId} is not inside a root of ${node.id}: ${String(f.uri)}`);
+        continue;
+      }
       try {
-        const uri = `dgx://${dgxRunnerClient.node}${f.path}`;
-        if (!parseDgxUri(uri)) continue;
-        await dgxRunnerClient.fetchFile(uri, path.join(job.framesDir!, file));
+        writeFileSync(path.join(job.framesDir!, file), await storageNodeService.readWhole(node, location, MAX_FRAME_BYTES));
         frames.push({ episode: Number(f.episode), step: Number(f.step) || 0, file });
       } catch (err) {
-        console.error(`[SimulationService] Failed to fetch frame ${file} for ${jobId}:`, err);
+        console.error(`[SimulationService] Failed to read frame ${file} for ${jobId}:`, err);
       }
     }
 
@@ -1558,7 +1600,7 @@ export class SimulationService extends EventEmitter {
       proc.kill('SIGTERM');
     }
     this.processes.clear();
-    for (const [, run] of this.dgxRuns) run.stop();
+    for (const [, run] of this.dgxRuns) run.handle.stop();
     this.dgxRuns.clear();
 
     this.jobs.clear();

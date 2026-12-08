@@ -31,7 +31,14 @@ import { fileURLToPath } from 'url';
 import { v4 as uuidv4 } from 'uuid';
 import { datasetRepository, robotTypeRepository } from '../repositories/index.js';
 import type { CreateDatasetInput, LeRobotInfo, LeRobotStats } from '../types/vla.types.js';
-import { dgxRunnerClient, DETACHED_STATUS, type DgxRunHandle, type DgxRunnerEvent } from './dgx/DgxRunnerClient.js';
+import {
+  dgxRunnerClient,
+  DETACHED_STATUS,
+  type DgxRunHandle,
+  type DgxRunnerEvent,
+  type RunnerNode,
+} from './dgx/DgxRunnerClient.js';
+import { formatNodeUri, parseNodeStoragePath } from '../storage/nodes/nodeUri.js';
 
 // ============================================================================
 // PATHS & CONSTANTS
@@ -300,7 +307,7 @@ class CosmosSyntheticService extends EventEmitter {
   private jobs = new Map<string, CosmosSyntheticJob>();
   private children = new Map<string, ChildProcess>();
   /** Isaac-teacher runs followed over SSH (they re-attach on their own after a lost connection). */
-  private dgxRuns = new Map<string, DgxRunHandle>();
+  private dgxRuns = new Map<string, { handle: DgxRunHandle; node: RunnerNode }>();
 
   static getInstance(): CosmosSyntheticService {
     if (!CosmosSyntheticService.instance) {
@@ -422,7 +429,7 @@ class CosmosSyntheticService extends EventEmitter {
       throw new ServiceError(
         'unavailable',
         cfg.remote === 'dgx'
-          ? `${cfg.label}: no DGX node configured on the server (DGX_RUNNER_HOST)`
+          ? `${cfg.label}: no storage node with a DGX runner is configured on the server (runner: in STORAGE_NODES_FILE)`
           : `${cfg.label} generator not found on the server`,
       );
     }
@@ -484,9 +491,12 @@ class CosmosSyntheticService extends EventEmitter {
     if (!(CANCELLABLE_STATUSES as readonly string[]).includes(job.status)) return job;
     this.killChild(id);
     if (MODE_CONFIGS[job.mode].remote === 'dgx') {
-      this.dgxRuns.get(id)?.stop();
+      const run = this.dgxRuns.get(id);
       this.dgxRuns.delete(id);
-      void dgxRunnerClient.cancel('collect', job.id);
+      if (run) {
+        run.handle.stop();
+        void dgxRunnerClient.cancel(run.node, 'collect', job.id);
+      }
     }
     this.update(job, { status: 'cancelled', phase: 'Cancelled' });
     // Best-effort: drop the partial output dir once the child is gone.
@@ -614,9 +624,12 @@ class CosmosSyntheticService extends EventEmitter {
   /**
    * Isaac-teacher mode: the DGX runner records the episodes in Isaac Sim and
    * converts them to LeRobot v3.0 on the node; the dataset is registered here
-   * with its node URI as `storagePath` and never copied off the node.
+   * with its node URI (`dgx://<node>/<root>/<rel>`) as `storagePath` and never
+   * copied off the node. It runs on the first storage node with a runner.
    */
   private async runOnDgx(job: CosmosSyntheticJob): Promise<void> {
+    const node = dgxRunnerClient.collectNode();
+    if (!node) return this.fail(job, 'No storage node with a DGX runner is configured on the server');
     this.update(job, {
       status: 'generating',
       phase: 'Starting Isaac Sim on the DGX node',
@@ -625,6 +638,7 @@ class CosmosSyntheticService extends EventEmitter {
     });
     const name = isaacDatasetName(job);
     const handle = dgxRunnerClient.startFollow(
+      node,
       'collect',
       job.id,
       ['--episodes', String(job.episodes), '--name', name],
@@ -633,20 +647,29 @@ class CosmosSyntheticService extends EventEmitter {
         this.applyDgxProgress(job, event);
       },
     );
-    this.dgxRuns.set(job.id, handle);
+    this.dgxRuns.set(job.id, { handle, node });
     const result = await handle.done;
-    if (this.dgxRuns.get(job.id) === handle) this.dgxRuns.delete(job.id);
+    if (this.dgxRuns.get(job.id)?.handle === handle) this.dgxRuns.delete(job.id);
     // Cancelled here, or the server is shutting down (the run goes on on the node).
     if ((job.status as string) === 'cancelled' || result.status === DETACHED_STATUS) return;
     if (result.status !== 'completed') {
       return this.fail(job, result.error ? String(result.error) : 'collection failed on the DGX node');
+    }
+    // The dataset must be a directory inside one of the node's roots: that is
+    // the only place the storage layer reads it from.
+    const location = parseNodeStoragePath(typeof result.datasetUri === 'string' ? result.datasetUri : null, [node]);
+    if (!location || typeof location === 'string' || !location.rel) {
+      return this.fail(
+        job,
+        `The DGX runner reported the dataset at ${String(result.datasetUri)}, which is not a directory inside a root of storage node "${node.id}"`,
+      );
     }
     this.update(job, { status: 'registering', phase: 'Registering dataset', progress: 96 });
     const dataset = await this.registerDatasetFromMeta(
       job,
       (result.info ?? {}) as Record<string, unknown> & Partial<LeRobotInfo>,
       toStatsJson(result.stats),
-      String(result.datasetUri),
+      formatNodeUri(location),
       {
         name,
         description: isaacDatasetDescription(result),
