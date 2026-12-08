@@ -31,7 +31,7 @@
 import type { Readable } from 'stream';
 import { posix } from 'path';
 import { prisma } from '../database/index.js';
-import { robotTypeRepository } from '../repositories/index.js';
+import { robotTypeRepository, skillDefinitionRepository } from '../repositories/index.js';
 import { loadStorageNodes, type StorageNodeConfig, type StorageNodesLoad } from '../storage/nodes/nodeConfig.js';
 import {
   absolutePathOf,
@@ -42,7 +42,8 @@ import {
   parseNodeStoragePath,
   type NodeLocation,
 } from '../storage/nodes/nodeUri.js';
-import { NodeTransport, StorageNodeError, type NodeLink } from '../storage/nodes/nodeTransport.js';
+import { NodeTransport, StorageNodeError, type NodeLink, type StreamOptions } from '../storage/nodes/nodeTransport.js';
+import { setStorageNodeCount } from '../config/features.js';
 import type { DatasetObjectStore } from './lerobot/RemoteDatasetReader.js';
 import { DatasetStoreError, setNodeTreeFactory, type DatasetTree, type TreeEntry } from './lerobot/DatasetTree.js';
 import type { RobotType } from '../types/vla.types.js';
@@ -70,6 +71,11 @@ export interface StorageNodeSummary {
   roots: Array<{ name: string; path: string; uri: string }>;
   scan: Array<{ path: string; maxDepth: number; autoRegister: boolean; robotType?: string }>;
   link: NodeLink;
+  /**
+   * A probe is still running: it did not answer within the short wait a list
+   * gives it, so `link` and `probe` are the last known state. Ask again.
+   */
+  checking: boolean;
   /** From the last successful probe. */
   probe: {
     at: string;
@@ -186,9 +192,13 @@ interface LeRobotNumbers {
 }
 
 const PROBE_TTL_MS = 30_000;
+/** How long a status answer waits for a probe before it answers with the last known state. */
+const PROBE_WAIT_MS = 2_000;
 const SCAN_TTL_MS = 5 * 60_000;
 const SETTLE_SECONDS = 300;
 const MAX_WHOLE_READ = 256 * 1024 * 1024;
+/** A short read (metadata, a parquet range) that takes longer than this is a stalled node. */
+const READ_TIMEOUT_MS = 120_000;
 
 function envNumber(value: string | undefined, fallback: number): number {
   const n = Number(value);
@@ -240,21 +250,26 @@ export class StorageNodeService {
   private config: StorageNodesLoad = { nodes: [], errors: [], source: null };
   private transport: NodeTransport;
   private readonly probes = new Map<string, StorageNodeSummary['probe']>();
+  /** When each node was last probed, answered or not: a node that is down is not asked again on every list. */
+  private readonly probedAt = new Map<string, number>();
   private readonly probing = new Map<string, Promise<void>>();
+  private readonly probeWaitMs: number;
   private readonly scans = new Map<string, { at: number; raw: HelperScan }>();
   private readonly scanning = new Map<string, Promise<HelperScan>>();
   /** Raw-set sizes from earlier scans, keyed `<node>|<root>/<rel>`; reused while the set's stamp is unchanged. */
   private readonly rawSizes = new Map<string, { stamp: string; sizeBytes: number | null; fileCount?: number | null }>();
   private timer: NodeJS.Timeout | null = null;
 
-  constructor(options: { transport?: NodeTransport; config?: StorageNodesLoad } = {}) {
+  constructor(options: { transport?: NodeTransport; config?: StorageNodesLoad; probeWaitMs?: number } = {}) {
     this.transport = options.transport ?? new NodeTransport();
     if (options.config) this.config = options.config;
+    this.probeWaitMs = options.probeWaitMs ?? PROBE_WAIT_MS;
   }
 
   /** Read the node list from the environment (once at start). */
   configure(load: StorageNodesLoad = loadStorageNodes()): StorageNodesLoad {
     this.config = load;
+    setStorageNodeCount(load.nodes.length);
     for (const error of load.errors) logger.warn(`[StorageNodes] ${error}`);
     if (load.nodes.length > 0) {
       logger.info(`[StorageNodes] ${load.nodes.length} node(s) from ${load.source}: ${load.nodes.map((n) => n.id).join(', ')}`);
@@ -305,23 +320,30 @@ export class StorageNodeService {
       roots: node.roots.map((r) => ({ name: r.name, path: r.path, uri: formatNodeUri({ nodeId: node.id, root: r.name, rel: '' }) })),
       scan: node.scan.map((s) => ({ path: s.path, maxDepth: s.maxDepth, autoRegister: s.autoRegister, ...(s.robotType ? { robotType: s.robotType } : {}) })),
       link: this.transport.link(node),
+      checking: this.probing.has(node.id),
       probe: this.probes.get(node.id) ?? null,
     };
   }
 
-  /** Ask one node how it is. Never throws: an unreachable node is a status, not an error. */
-  async probe(node: StorageNodeConfig): Promise<void> {
+  /**
+   * Ask one node how it is. Never throws: an unreachable node is a status, not
+   * an error. While the node's breaker is open the probe is answered by it at
+   * once, unless `force` (an explicit refresh) asks the node anyway.
+   */
+  async probe(node: StorageNodeConfig, options: { force?: boolean } = {}): Promise<void> {
     const running = this.probing.get(node.id);
     if (running) return running;
+    this.probedAt.set(node.id, Date.now());
     const work = (async () => {
       try {
         const result = await this.transport.call<{
           helperVersion: number; hostname: string; machine: string; python: string; roots: NodeRootStatus[];
-        }>(node, { op: 'probe', roots: node.roots }, { force: true, timeoutMs: 15_000 });
+        }>(node, { op: 'probe', roots: node.roots }, { force: options.force, timeoutMs: 15_000 });
         this.probes.set(node.id, { at: new Date().toISOString(), ...result });
       } catch (error) {
         logger.warn(`[StorageNodes] ${node.id}: probe failed: ${(error as Error).message}`);
       } finally {
+        this.probedAt.set(node.id, Date.now());
         this.probing.delete(node.id);
       }
     })();
@@ -329,20 +351,43 @@ export class StorageNodeService {
     return work;
   }
 
-  /** Every node with its reachability; nodes not probed in the last 30 s are probed first (in parallel). */
-  async listNodes(options: { refresh?: boolean } = {}): Promise<StorageNodeSummary[]> {
-    const stale = this.config.nodes.filter((node) => {
-      const last = this.probes.get(node.id);
-      return options.refresh || !last || Date.now() - Date.parse(last.at) > PROBE_TTL_MS;
+  private probeDue(node: StorageNodeConfig, refresh: boolean | undefined): boolean {
+    if (refresh) return true;
+    const at = this.probedAt.get(node.id);
+    return at === undefined || Date.now() - at > PROBE_TTL_MS;
+  }
+
+  /**
+   * Probe the nodes that are due (not asked in the last 30 s, failed asks
+   * included), in the background, and wait for them at most `probeWaitMs`: a
+   * node that does not answer in time is reported as `checking` with its last
+   * known state, so one unreachable node never holds up the answer.
+   */
+  private async probeDueNodes(nodes: readonly StorageNodeConfig[], refresh: boolean | undefined): Promise<void> {
+    const due = nodes.filter((node) => this.probeDue(node, refresh));
+    if (due.length === 0) return;
+    const all = Promise.all(due.map((node) => this.probe(node, { force: refresh })));
+    let timer: NodeJS.Timeout | undefined;
+    const budget = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, this.probeWaitMs);
+      timer.unref();
     });
-    await Promise.all(stale.map((node) => this.probe(node)));
+    try {
+      await Promise.race([all, budget]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** Every node with its reachability, answered within a couple of seconds whatever the nodes do. */
+  async listNodes(options: { refresh?: boolean } = {}): Promise<StorageNodeSummary[]> {
+    await this.probeDueNodes(this.config.nodes, options.refresh);
     return this.config.nodes.map((node) => this.summary(node));
   }
 
   async getNode(id: string, options: { refresh?: boolean } = {}): Promise<StorageNodeSummary> {
     const node = this.node(id);
-    const last = this.probes.get(id);
-    if (options.refresh || !last || Date.now() - Date.parse(last.at) > PROBE_TTL_MS) await this.probe(node);
+    await this.probeDueNodes([node], options.refresh);
     return this.summary(node);
   }
 
@@ -368,6 +413,12 @@ export class StorageNodeService {
         sizeBudgetSeconds: envNumber(process.env.STORAGE_NODE_SCAN_SIZE_BUDGET_S, 60),
       }, { timeoutMs: 240_000 })
       .then((raw) => {
+        // Only the raw sets this scan saw are remembered: one that was deleted
+        // or moved is not sent to the node with every scan from now on.
+        const seen = new Set(raw.items.filter((item) => item.kind === 'raw').map((item) => `${node.id}|${nodePathOf(item)}`));
+        for (const key of [...this.rawSizes.keys()]) {
+          if (key.startsWith(`${node.id}|`) && !seen.has(key)) this.rawSizes.delete(key);
+        }
         for (const item of raw.items) {
           if (item.kind === 'raw' && item.stamp && item.sizeBytes !== null) {
             this.rawSizes.set(`${node.id}|${nodePathOf(item)}`, { stamp: item.stamp, sizeBytes: item.sizeBytes, fileCount: item.fileCount });
@@ -450,7 +501,12 @@ export class StorageNodeService {
 
   // ── files ─────────────────────────────────────────────────────────────────
 
-  async browse(nodeId: string, path: unknown, options: { after?: string; limit?: number } = {}): Promise<{ path: string; uri: string; entries: NodeDirEntry[]; nextCursor: string | null }> {
+  /** The raw sets whose sizes the next scan of `nodeId` is given, for tests. */
+  knownRawSets(nodeId: string): string[] {
+    return [...this.rawSizes.keys()].filter((key) => key.startsWith(`${nodeId}|`)).map((key) => key.slice(nodeId.length + 1));
+  }
+
+  async browse(nodeId: string, path: unknown, options: { after?: string; limit?: number; signal?: AbortSignal } = {}): Promise<{ path: string; uri: string; entries: NodeDirEntry[]; nextCursor: string | null }> {
     const node = this.node(nodeId);
     const location = this.location(node, path);
     if (options.after !== undefined && (options.after.includes('/') || options.after.includes('\0'))) {
@@ -458,52 +514,66 @@ export class StorageNodeService {
     }
     const page = await this.transport.call<{ entries: NodeDirEntry[]; nextCursor: string | null }>(node, {
       op: 'list', root: this.rootPath(node, location.root), rel: location.rel, after: options.after ?? '', limit: options.limit ?? 500,
-    });
+    }, { signal: options.signal });
     return { path: nodePathOf(location), uri: formatNodeUri(location), ...page };
   }
 
-  async stat(nodeId: string, path: unknown): Promise<NodeDirEntry & { path: string; uri: string }> {
+  async stat(nodeId: string, path: unknown, options: { signal?: AbortSignal } = {}): Promise<NodeDirEntry & { path: string; uri: string }> {
     const node = this.node(nodeId);
     const location = this.location(node, path);
-    const info = await this.transport.call<NodeDirEntry>(node, { op: 'stat', root: this.rootPath(node, location.root), rel: location.rel });
+    const info = await this.transport.call<NodeDirEntry>(node, { op: 'stat', root: this.rootPath(node, location.root), rel: location.rel }, { signal: options.signal });
     return { ...info, path: nodePathOf(location), uri: formatNodeUri(location) };
   }
 
-  /** A file's bytes (or the inclusive `range` of them), streamed from the node. */
-  openFile(node: StorageNodeConfig, location: NodeLocation, range: { start: number; end: number } | undefined, signal?: AbortSignal): Promise<Readable> {
+  /**
+   * The inclusive `window` of a file's bytes, streamed from the node. Always a
+   * window — a whole file is `{ start: 0, end: size - 1 }` with the size the
+   * caller announced — so a file still growing cannot send more than the
+   * response promised. `options` bound the stream's idle and total time.
+   */
+  openFile(
+    node: StorageNodeConfig,
+    location: NodeLocation,
+    window: { start: number; end: number },
+    signal?: AbortSignal,
+    options: Omit<StreamOptions, 'signal'> = {},
+  ): Promise<Readable> {
     return this.transport.stream(node, {
       op: 'read',
       root: this.rootPath(node, location.root),
       rel: location.rel,
-      offset: range?.start ?? 0,
-      length: range ? range.end - range.start + 1 : -1,
-    }, { signal });
+      offset: window.start,
+      length: Math.max(0, window.end - window.start + 1),
+    }, { ...options, signal });
   }
 
   /** The SHA-256 of a file, computed on the node: nothing crosses the network but the digest. */
-  async checksum(nodeId: string, path: unknown): Promise<{ path: string; uri: string; sha256: string; size: number }> {
+  async checksum(nodeId: string, path: unknown, options: { signal?: AbortSignal } = {}): Promise<{ path: string; uri: string; sha256: string; size: number }> {
     const node = this.node(nodeId);
     const location = this.location(node, path);
     const result = await this.transport.call<{ sha256: string; size: number }>(node, {
       op: 'sha256', root: this.rootPath(node, location.root), rel: location.rel,
-    }, { timeoutMs: 15 * 60_000 });
+    }, { timeoutMs: 15 * 60_000, signal: options.signal });
     return { path: nodePathOf(location), uri: formatNodeUri(location), sha256: result.sha256, size: result.size };
   }
 
-  /** A whole file into memory — only for files known to be small (metadata, parquet the reader asks for). */
+  /**
+   * A whole file into memory — only for files known to be small (metadata,
+   * parquet the reader asks for). A short read: it never waits behind the
+   * node's video streams and downloads.
+   */
   async readWhole(node: StorageNodeConfig, location: NodeLocation, maxBytes = MAX_WHOLE_READ): Promise<Buffer> {
-    const stream = await this.openFile(node, location, undefined);
-    const chunks: Buffer[] = [];
-    let total = 0;
-    for await (const chunk of stream) {
-      total += (chunk as Buffer).length;
-      if (total > maxBytes) {
-        stream.destroy();
-        throw new StorageNodeError('FILE_TOO_LARGE', `${nodePathOf(location)} is larger than ${maxBytes} bytes`, 413);
-      }
-      chunks.push(chunk as Buffer);
-    }
-    return Buffer.concat(chunks);
+    return this.transport.read(node, {
+      op: 'read', root: this.rootPath(node, location.root), rel: location.rel, offset: 0, length: -1, maxBytes,
+    }, { maxBytes, timeoutMs: READ_TIMEOUT_MS });
+  }
+
+  /** `length` bytes of a file from `offset` — a short read, like {@link readWhole}. */
+  async readRange(node: StorageNodeConfig, location: NodeLocation, offset: number, length: number): Promise<Buffer> {
+    if (length <= 0) return Buffer.alloc(0);
+    return this.transport.read(node, {
+      op: 'read', root: this.rootPath(node, location.root), rel: location.rel, offset, length,
+    }, { maxBytes: length, timeoutMs: READ_TIMEOUT_MS });
   }
 
   /** Every regular file under a directory, relative to it. */
@@ -518,11 +588,18 @@ export class StorageNodeService {
     return looksLikeNodeStoragePath(storagePath);
   }
 
-  /** The node and location of a node dataset, or a refusal saying why it cannot be read. */
+  /**
+   * The node and location of a node dataset, or a refusal saying why it
+   * cannot be read. A dataset is a directory inside a root: a row naming the
+   * root itself would hand out the whole of it, so it is never read.
+   */
   resolveDataset(storagePath: string | null | undefined): { node: StorageNodeConfig; location: NodeLocation } {
     const parsed = parseNodeStoragePath(storagePath, this.config.nodes);
     if (parsed === null) throw new StorageNodeError('NOT_A_NODE_DATASET', 'The dataset is not stored on a storage node', 409);
     if (typeof parsed === 'string') throw new StorageNodeError('STORAGE_NODE_NOT_CONFIGURED', `The dataset's files cannot be reached: ${parsed}`, 409);
+    if (!parsed.rel) {
+      throw new StorageNodeError('NODE_ROOT_NOT_A_DATASET', `${formatNodeUri(parsed)} is a whole root of the storage node, not a dataset inside it, so it is not read`, 409);
+    }
     return { node: this.node(parsed.nodeId), location: parsed };
   }
 
@@ -559,13 +636,7 @@ export class StorageNodeService {
           throw error;
         }
       },
-      readRange: async (path, offset, length) => {
-        if (length <= 0) return Buffer.alloc(0);
-        const stream = await this.openFile(node, at(path), { start: offset, end: offset + length - 1 });
-        const chunks: Buffer[] = [];
-        for await (const chunk of stream) chunks.push(chunk as Buffer);
-        return Buffer.concat(chunks);
-      },
+      readRange: (path, offset, length) => this.readRange(node, at(path), offset, length),
     };
   }
 
@@ -598,6 +669,11 @@ export class StorageNodeService {
       return { dataset: await datasetService.get(existing.id), created: false, updated: changed };
     }
 
+    // Checked here, not left to the dataset service, whose plain Error would be a 500.
+    if (input.skillId && !(await skillDefinitionRepository.findById(input.skillId))) {
+      throw new StorageNodeError('SKILL_NOT_FOUND', `Skill ${input.skillId} does not exist`, 404, { uri });
+    }
+
     const types = await robotTypeRepository.findAll();
     const configured = this.autoRegisterFor(node, nodePathOf(location)).robotType;
     const robotType = pickRobotType(types, {
@@ -616,7 +692,7 @@ export class StorageNodeService {
       );
     }
 
-    const dataset = await datasetService.create({
+    const dataset = await datasetService.createOnStorageNode({
       name: input.name?.trim() || posix.basename(location.rel),
       description: input.description?.trim() || `Stored on ${node.label} (${uri}); registered from the storage node, files stay on the node.`,
       robotTypeId: robotType.id,

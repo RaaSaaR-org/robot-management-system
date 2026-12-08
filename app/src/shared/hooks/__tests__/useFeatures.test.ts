@@ -21,6 +21,7 @@ const DEFAULT_FLAGS = {
   signInRequired: true,
   natsEnabled: false,
   rustfsEnabled: false,
+  storageNodesConfigured: false,
 };
 
 const ENABLED_FLAGS = {
@@ -29,6 +30,7 @@ const ENABLED_FLAGS = {
   signInRequired: true,
   natsEnabled: true,
   rustfsEnabled: false,
+  storageNodesConfigured: true,
 };
 
 const mockGet = apiClient.get as unknown as ReturnType<typeof vi.fn>;

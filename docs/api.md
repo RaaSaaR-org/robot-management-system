@@ -291,28 +291,34 @@ server's own Hub token; refusals (`DATASET_DEGRADED`, `HF_TOKEN_MISSING`,
 
 Datasets that stay on a GPU box (DGX) and are read over SSH when opened.
 Contract, configuration and security: `docs/dgx-dataset-storage.md`. With
-multi-tenancy on, every route needs `super-admin`.
+multi-tenancy on, every route needs `super-admin`, and so does reading a node
+dataset through the dataset endpoints (403 `STORAGE_NODE_FORBIDDEN`). Scanning
+(`POST /:node/scan`, `?refresh=1` on `/:node/datasets`) needs `member`.
 
 | Method | Path | Description |
 |---|---|---|
-| GET | `/` | `{nodes, configErrors}` — each node with `link` (online/unreachable/unknown) and `probe` (free/total bytes per root); `?refresh=1` probes now |
+| GET | `/` | `{nodes, configErrors}` — each node with `link` (online/unreachable/unknown), `probe` (free/total bytes per root) and `checking` (a probe did not answer within the 2 s the list waits; ask again); `?refresh=1` probes now |
 | GET | `/:node` | One node |
 | GET | `/:node/datasets` | Last scan (5 min cache; `?refresh=1`): LeRobot datasets and raw episode sets with size, `settled`, and `registered{datasetId, name, stale}` |
 | POST | `/:node/scan` | Scan now |
 | GET | `/:node/browse?path=<root>/<rel>&after=&limit=` | One directory page, byte-sorted, `nextCursor` |
 | GET | `/:node/stat?path=` | One entry |
-| GET, HEAD | `/:node/content?path=[&download=1]` | The file's bytes streamed from the node; `Range` → 206/416 |
+| GET, HEAD | `/:node/content?path=[&download=1]` | The file's bytes streamed from the node; `Range` → 206/416; `download=1` sets `filename` (ASCII) and `filename*` (UTF-8) |
 | GET | `/:node/checksum?path=` | `{sha256, size}` computed on the node |
-| POST | `/:node/register` | `{path\|uri, name?, description?, robotTypeId?, skillId?}` → 201 new Dataset row from `meta/info.json`, 200 when one already points there (numbers refreshed); 422 `NOT_A_LEROBOT_DATASET` / `ROBOT_TYPE_REQUIRED` |
+| POST | `/:node/register` | `{path\|uri, name?, description?, robotTypeId?, skillId?}` → 201 new Dataset row from `meta/info.json`, 200 when one already points there (numbers refreshed); 422 `NOT_A_LEROBOT_DATASET` / `ROBOT_TYPE_REQUIRED`; 404 `ROBOT_TYPE_NOT_FOUND` / `SKILL_NOT_FOUND` |
 | POST | `/auto-register` | One auto-register pass now |
 | GET | `/resolve?uri=dgx://node/root/rel` | Stat of a node path (also the legacy `node:/abs/path`) |
 
 Errors carry `code`: `STORAGE_NODE_UNAVAILABLE` (503, `Retry-After`),
 `STORAGE_NODE_TIMEOUT` (504), `STORAGE_NODE_BUSY` (503),
 `STORAGE_NODE_MISCONFIGURED` (502), `STORAGE_NODE_NOT_FOUND` / `NOT_FOUND` /
-`UNKNOWN_ROOT` (404), `INVALID_PATH` (400). A dataset row whose node is not
-configured here answers 409 `STORAGE_NODE_NOT_CONFIGURED` on its episode and
-file routes.
+`UNKNOWN_ROOT` (404), `INVALID_PATH` (400), `ROOT_FORBIDDEN` (403, the root's
+real path on the node is a system or home directory). A dataset row whose node
+is not configured here answers 409 `STORAGE_NODE_NOT_CONFIGURED` on its episode
+and file routes, and one naming a whole root 409 `NODE_ROOT_NOT_A_DATASET`.
+`POST /api/datasets` refuses a node `storagePath` (400
+`NODE_STORAGE_PATH_REFUSED`): node rows come from `/:node/register` only. A node
+video answer carries at most 8 MiB (206); the player asks for the next window.
 
 ### Deployments (`/api/deployments`)
 

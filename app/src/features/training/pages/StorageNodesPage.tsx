@@ -31,6 +31,16 @@ import type { DiscoveredDataset, NodeScan, StorageNode, StorageNodesResponse } f
 
 type ScanState = { scan: NodeScan | null; loading: boolean; error: string | null };
 
+/** How soon the page asks again about a node the server is still probing. */
+const CHECKING_POLL_MS = 2000;
+
+/** The reachability tag of a node: its last known state, or "Checking…" while the first probe runs. */
+export function linkTag(node: StorageNode): { label: string; tone: 'success' | 'danger' | 'info' | 'neutral' } {
+  if (node.link.state === 'online') return { label: 'Online', tone: 'success' };
+  if (node.link.state === 'unreachable') return { label: 'Unreachable', tone: 'danger' };
+  return node.checking ? { label: 'Checking…', tone: 'info' } : { label: 'Unknown', tone: 'neutral' };
+}
+
 /** The one word a dataset's row leads with: registered, needs a refresh, still being written, or not yet here. */
 export function datasetState(d: DiscoveredDataset): { label: string; tone: 'success' | 'warning' | 'info' | 'neutral' } {
   if (d.registered?.stale) return { label: 'Numbers changed', tone: 'warning' };
@@ -106,6 +116,17 @@ function StorageNodesHub() {
   }, [load]);
 
   const nodes = useMemo(() => data?.nodes ?? [], [data]);
+
+  // The server answers within a couple of seconds and marks a node whose probe
+  // is still running as `checking`; ask again until every node has an answer.
+  const checking = nodes.some((n) => n.checking);
+  useEffect(() => {
+    if (!checking) return;
+    const timer = setTimeout(() => {
+      storageNodesApi.listNodes().then(setData).catch(() => { /* the next load says why */ });
+    }, CHECKING_POLL_MS);
+    return () => clearTimeout(timer);
+  }, [checking, data]);
   const online = nodes.filter((n) => n.link.state === 'online').length;
   const free = nodes.reduce((sum, n) => sum + (n.probe?.roots ?? []).reduce((s, r) => Math.max(s, r.freeBytes ?? 0), 0), 0);
   const found = Object.values(scans).flatMap((s) => s.scan?.datasets ?? []);
@@ -180,7 +201,7 @@ interface NodePanelProps {
 const NodePanel = memo(function NodePanel({ node, state, onScan, onRegistered, onBrowse }: NodePanelProps) {
   const navigate = useNavigate();
   const [busy, setBusy] = useState<string | null>(null);
-  const reachable = node.link.state !== 'unreachable';
+  const link = linkTag(node);
 
   const register = async (d: DiscoveredDataset) => {
     setBusy(d.path);
@@ -274,8 +295,8 @@ const NodePanel = memo(function NodePanel({ node, state, onScan, onRegistered, o
         description={description}
         actions={(
           <>
-            <StatusTag tone={reachable ? (node.link.state === 'online' ? 'success' : 'neutral') : 'danger'} dot>
-              {node.link.state === 'online' ? 'Online' : node.link.state === 'unreachable' ? 'Unreachable' : 'Unknown'}
+            <StatusTag tone={link.tone} dot>
+              {link.label}
             </StatusTag>
             <Button variant="secondary" size="sm" leftIcon={<RefreshCw />} isLoading={state.loading} onClick={onScan}>
               Scan now

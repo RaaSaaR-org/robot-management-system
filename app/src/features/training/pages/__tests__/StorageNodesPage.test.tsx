@@ -7,7 +7,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, waitFor, fireEvent, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
-import { StorageNodesPage, datasetState } from '../StorageNodesPage';
+import { StorageNodesPage, datasetState, linkTag } from '../StorageNodesPage';
 import type { DiscoveredDataset, NodeScan, StorageNodesResponse } from '../../types/storageNode.types';
 
 const api = vi.hoisted(() => ({
@@ -160,11 +160,34 @@ describe('StorageNodesPage', () => {
     expect(api.browse).toHaveBeenCalledWith('gpu-node-1', 'datasets', undefined);
   });
 
+  it('shows a node the server is still probing as checking, and asks again until it has an answer', async () => {
+    const pending = { ...NODES.nodes[1], link: { ...NODES.nodes[1].link, state: 'unknown' as const, lastError: null }, checking: true };
+    api.listNodes
+      .mockResolvedValueOnce({ ...NODES, nodes: [NODES.nodes[0], pending] })
+      .mockResolvedValue(NODES);
+    renderPage();
+    const b = await screen.findByTestId('storage-node-gpu-node-2');
+    expect(within(b).getByText('Checking…')).toBeInTheDocument();
+    expect(screen.getByTestId('storage-node-gpu-node-1')).toBeInTheDocument(); // the answered node is shown at once
+    await waitFor(() => expect(within(screen.getByTestId('storage-node-gpu-node-2')).getByText('Unreachable')).toBeInTheDocument(), { timeout: 4000 });
+    expect(api.listNodes).toHaveBeenCalledTimes(2);
+    expect(api.listNodes).toHaveBeenLastCalledWith(); // a plain re-read: it neither forces a probe nor rescans
+  });
+
   it('says how to configure nodes when there are none', async () => {
     api.listNodes.mockResolvedValue({ nodes: [], configErrors: ['entry 1: roots must not be empty'] });
     renderPage();
     expect(await screen.findByText('No storage nodes configured')).toBeInTheDocument();
     expect(screen.getByText('entry 1: roots must not be empty')).toBeInTheDocument();
+  });
+});
+
+describe('linkTag', () => {
+  it('says checking only while a node has no known state yet', () => {
+    const node = NODES.nodes[0];
+    expect(linkTag({ ...node, checking: true }).label).toBe('Online'); // the last known state stays
+    expect(linkTag({ ...node, link: { ...node.link, state: 'unknown' }, checking: true }).label).toBe('Checking…');
+    expect(linkTag({ ...node, link: { ...node.link, state: 'unknown' } }).label).toBe('Unknown');
   });
 });
 

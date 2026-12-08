@@ -52,7 +52,14 @@ describe('parseStorageNodes', () => {
     ['/home/robot', 'home directory'],
     ['/home/robot/', 'home directory'],
     ['/root', 'home directory'],
+    ['/root/datasets', 'home directory'],
     ['/etc', 'system directory'],
+    ['/etc/ssl', 'system directory'],
+    ['/proc/self', 'system directory'],
+    ['/var/lib/docker', 'system directory'],
+    ['/usr/share/data', 'system directory'],
+    ['/dev/shm', 'system directory'],
+    ['/var', 'system directory'],
     ['relative/path', 'absolute'],
   ])('refuses the root %s', (path, why) => {
     const { nodes, errors } = parseStorageNodes({ nodes: [{ ...DGX, roots: { datasets: path }, scan: undefined }] });
@@ -63,6 +70,9 @@ describe('parseStorageNodes', () => {
   it('allows a directory inside a home or a data disk', () => {
     expect(forbiddenRootReason('/home/robot/datasets')).toBeNull();
     expect(forbiddenRootReason('/data/lab')).toBeNull();
+    expect(forbiddenRootReason('/mnt/nvme/datasets')).toBeNull();
+    expect(forbiddenRootReason('/var/datasets')).toBeNull();
+    expect(forbiddenRootReason('/etcetera/datasets')).toBeNull(); // a sibling of /etc, not inside it
   });
 
   it.each([

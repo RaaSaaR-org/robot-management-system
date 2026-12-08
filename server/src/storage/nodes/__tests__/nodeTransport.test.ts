@@ -17,7 +17,7 @@ import { tmpdir } from 'os';
 import { join } from 'path';
 import type { ChildProcess } from 'child_process';
 import { parseStorageNodes, type StorageNodeConfig } from '../nodeConfig.js';
-import { LocalPythonLauncher, NodeTransport, SshLauncher, sshArgs, StorageNodeError, type HelperLauncher } from '../nodeTransport.js';
+import { LocalPythonLauncher, NodeTransport, Slots, SshLauncher, sshArgs, StorageNodeError, type HelperLauncher } from '../nodeTransport.js';
 
 let base: string;
 let root: string;
@@ -55,6 +55,18 @@ beforeAll(() => {
     if (ep !== 'episode_000002') write(`lab/raw/door_v3/${ep}/DONE`, '');
   }
   write('lab/cache/x/meta.json', '{}'); // not a dataset
+  // Links out of the root that a scan must not follow (a dataset's meta, an episode, an episode's meta.json).
+  mkdirSync(join(base, 'elsewhere', 'meta'), { recursive: true });
+  writeFileSync(join(base, 'elsewhere', 'meta', 'info.json'), JSON.stringify({ ...INFO, robot_type: 'outside' }));
+  mkdirSync(join(base, 'elsewhere', 'episode_000000'), { recursive: true });
+  writeFileSync(join(base, 'elsewhere', 'episode_000000', 'meta.json'), JSON.stringify({ fps: 99, teacher: 'outside' }));
+  writeFileSync(join(base, 'elsewhere', 'secret.json'), JSON.stringify({ fps: 77, teacher: 'outside' }));
+  mkdirSync(join(root, 'trap', 'linked-meta'), { recursive: true });
+  symlinkSync(join(base, 'elsewhere', 'meta'), join(root, 'trap', 'linked-meta', 'meta'));
+  mkdirSync(join(root, 'trap', 'linked-episode'), { recursive: true });
+  symlinkSync(join(base, 'elsewhere', 'episode_000000'), join(root, 'trap', 'linked-episode', 'episode_000000'));
+  write('trap/linked-episode-meta/episode_000000/DONE', '');
+  symlinkSync(join(base, 'elsewhere', 'secret.json'), join(root, 'trap', 'linked-episode-meta', 'episode_000000', 'meta.json'));
   const hourAgo = Date.now() / 1000 - 3600;
   utimesSync(join(root, 'lab/lerobot/door_v3'), hourAgo, hourAgo); // the dataset directory itself last changed an hour ago
   write('.ssh/id_ed25519', 'PRIVATE');
@@ -78,24 +90,24 @@ async function read(request: Record<string, unknown>): Promise<Buffer> {
 }
 
 describe('sshArgs', () => {
-  it('runs a constant remote command around one base64 word, behind --', () => {
-    const args = sshArgs(node, 'eyJvcCI6InByb2JlIn0=', { controlDir: '/tmp/neodem-ssh-1000' });
+  it('runs one constant remote command behind --: program and request travel on stdin', () => {
+    const args = sshArgs(node, { controlDir: '/tmp/neodem-ssh-1000' });
     const dash = args.indexOf('--');
-    expect(args.slice(dash)).toEqual(['--', 'localhost', "python3 - 'eyJvcCI6InByb2JlIn0='"]);
+    expect(args.slice(dash)).toEqual(['--', 'localhost', 'python3 -']);
     for (const option of ['BatchMode=yes', 'ClearAllForwardings=yes', 'ForwardAgent=no', 'RequestTTY=no', 'ControlMaster=auto', 'ControlPath=/tmp/neodem-ssh-1000/local-node']) {
       expect(args).toContain(option);
     }
   });
 
   it('does not multiplex when the socket path would be too long for the OS', () => {
-    const args = sshArgs(node, 'e30=', { controlDir: `/tmp/${'x'.repeat(100)}` });
+    const args = sshArgs(node, { controlDir: `/tmp/${'x'.repeat(100)}` });
     expect(args).toContain('ControlMaster=no');
     expect(args).toContain('ControlPath=none');
   });
 
   it('passes user, port and identity file from the node config', () => {
     const custom = parseStorageNodes({ nodes: [{ id: 'gpu-node-2', ssh: { host: '10.0.0.12', user: 'robot', port: 2222, identityFile: '/home/robot/.ssh/id_dgx' }, roots: { d: '/data/x' } }] }).nodes[0];
-    const args = sshArgs(custom, 'e30=');
+    const args = sshArgs(custom);
     expect(args).toEqual(expect.arrayContaining(['-p', '2222', '-i', '/home/robot/.ssh/id_dgx', 'IdentitiesOnly=yes']));
     expect(args[args.indexOf('--') + 1]).toBe('robot@10.0.0.12');
   });
@@ -156,6 +168,20 @@ describe('remote helper', () => {
     expect(error).toMatchObject({ statusCode: status, code });
   });
 
+  it('never reads past the size the file had when it was opened, and refuses a range the file no longer has', async () => {
+    const rel = 'lab/lerobot/door_v3/data/chunk-000/file-000.parquet';
+    const error = await read({ rel, offset: 15, length: 10 }).catch((e) => e);
+    expect(error).toMatchObject({ statusCode: 409, code: 'FILE_CHANGED' });
+    expect((await read({ rel, offset: 15 })).toString()).toBe('-PAR1'); // whole-file reads stop at the size seen at open
+  });
+
+  it('refuses a short read of a file larger than it may hold, before sending a byte', async () => {
+    const rel = 'lab/lerobot/door_v3/videos/observation.images.head/chunk-000/file-000.mp4';
+    const error = await transport.read(node, { op: 'read', root, rel, length: -1, maxBytes: 100 }).catch((e) => e);
+    expect(error).toMatchObject({ statusCode: 413, code: 'FILE_TOO_LARGE' });
+    expect((await transport.read(node, { op: 'read', root, rel, length: -1, maxBytes: 3000 })).length).toBe(3000);
+  });
+
   it('fails a stream of a missing file instead of ending it as an empty one', async () => {
     const error = await read({ rel: 'lab/nope.bin' }).catch((e) => e);
     expect(error).toMatchObject({ statusCode: 404, code: 'NOT_FOUND' });
@@ -184,6 +210,122 @@ describe('remote helper', () => {
       known: { 'datasets/lab/raw/door_v3': { stamp: raw.stamp, sizeBytes: 42, fileCount: 1 } },
     });
     expect(again.items[0]).toMatchObject({ sizeBytes: 42, fileCount: 1 });
+  });
+
+  it('takes a request far larger than one argv word may be (the request rides on stdin)', async () => {
+    // Linux caps one argument at 128 KiB; this request is ~10x that.
+    const known = Object.fromEntries(Array.from({ length: 6000 }, (_, i) => [
+      `datasets/lab/raw/set_${String(i).padStart(5, '0')}_${'x'.repeat(160)}`,
+      { stamp: `${i}:3:2`, sizeBytes: i, fileCount: 1 },
+    ]));
+    expect(JSON.stringify(known).length).toBeGreaterThan(1_000_000);
+    const scan = await transport.call<{ items: Array<Record<string, any>> }>(node, {
+      op: 'scan', roots: node.roots, targets: [{ root: 'datasets', rel: 'lab/raw', maxDepth: 2 }], known,
+    });
+    expect(scan.items.map((i) => i.rel)).toEqual(['lab/raw/door_v3']);
+  });
+
+  it('does not follow a link out of the root while scanning: no dataset, episode or meta.json from outside', async () => {
+    const scan = await transport.call<{ items: Array<Record<string, any>>; errors: unknown[] }>(node, {
+      op: 'scan', roots: node.roots, targets: [{ root: 'datasets', rel: 'trap', maxDepth: 3 }], settleSeconds: 0,
+    });
+    const byRel = Object.fromEntries(scan.items.map((i) => [i.rel, i]));
+    expect(byRel['trap/linked-meta']).toBeUndefined(); // its meta/ is a link to elsewhere/meta
+    expect(byRel['trap/linked-episode']).toBeUndefined(); // its only episode is a link out
+    expect(byRel['trap/linked-episode-meta']).toMatchObject({ kind: 'raw', episodes: 1, episodesDone: 1, sample: null });
+    expect(JSON.stringify(scan)).not.toMatch(/outside/);
+  });
+});
+
+describe('a root whose real path is a system or home directory', () => {
+  let linkBase: string;
+  beforeAll(() => {
+    linkBase = realpathSync(mkdtempSync(join(tmpdir(), 'node-sysroot-')));
+    symlinkSync('/', join(linkBase, 'disk'));
+    symlinkSync('/etc', join(linkBase, 'etc-data'));
+  });
+  afterAll(() => rmSync(linkBase, { recursive: true, force: true }));
+
+  it.each(['disk', 'etc-data'])('is refused on the node even though its configured spelling passed (%s)', async (name) => {
+    const linkRoot = join(linkBase, name);
+    const linked = parseStorageNodes({ nodes: [{ id: 'link-node', ssh: 'localhost', roots: { datasets: linkRoot } }] }).nodes[0];
+    expect(linked).toBeDefined(); // the server cannot see where the link goes
+    const t = new NodeTransport(new LocalPythonLauncher());
+    const error = await t.call(linked, { op: 'list', root: linkRoot, rel: '' }).catch((e) => e);
+    expect(error).toMatchObject({ statusCode: 403, code: 'ROOT_FORBIDDEN' });
+    const probe = await t.call<{ roots: Array<{ exists: boolean; error?: string }> }>(linked, { op: 'probe', roots: linked.roots });
+    expect(probe.roots[0]).toMatchObject({ exists: false, error: expect.stringMatching(/system or home/) });
+    const scan = await t.call<{ items: unknown[]; errors: Array<{ error: string }> }>(linked, {
+      op: 'scan', roots: linked.roots, targets: [{ root: 'datasets', rel: '', maxDepth: 1 }],
+    });
+    expect(scan.items).toEqual([]);
+    expect(scan.errors[0].error).toMatch(/system or home/);
+  });
+});
+
+describe('the read pool', () => {
+  it('keeps its last slot for short reads: a stream may not take it, a short read may', async () => {
+    const slots = new Slots(2);
+    const firstStream = await slots.acquire(1000, undefined, 1);
+    const secondStream = await slots.acquire(50, undefined, 1).catch((e) => e);
+    expect(secondStream).toMatchObject({ statusCode: 503, code: 'STORAGE_NODE_BUSY' });
+    const shortRead = await slots.acquire(50, undefined, 0);
+    expect(slots.inUse).toBe(2);
+    shortRead();
+    firstStream();
+    expect(slots.inUse).toBe(0);
+  });
+
+  it('hands a freed slot to the first waiter that may take it, a short read before a stream that may not', async () => {
+    const slots = new Slots(2);
+    const a = await slots.acquire(1000, undefined, 0);
+    const b = await slots.acquire(1000, undefined, 0);
+    const order: string[] = [];
+    const stream = slots.acquire(1000, undefined, 1).then((release) => { order.push('stream'); return release; });
+    const short = slots.acquire(1000, undefined, 0).then((release) => { order.push('short'); return release; });
+    a(); // one slot free: the stream would take the last one, the short read may
+    const releaseShort = await short;
+    expect(order).toEqual(['short']);
+    b();
+    releaseShort();
+    (await stream)();
+    expect(order).toEqual(['short', 'stream']);
+    expect(slots.inUse).toBe(0);
+  });
+});
+
+describe('a stream that stops moving', () => {
+  let bigRel: string;
+  beforeAll(() => {
+    bigRel = 'lab/big/blob.bin';
+    write(bigRel, Buffer.alloc(8 * 1024 * 1024, 3));
+  });
+
+  /** Opens a stream nobody reads, and resolves with how it ended. */
+  async function unread(t: NodeTransport, options: Parameters<NodeTransport['stream']>[2]): Promise<Error> {
+    const body = await t.stream(node, { op: 'read', root, rel: bigRel }, options);
+    return new Promise((resolve) => body.once('error', resolve));
+  }
+
+  async function slotsFreed(t: NodeTransport): Promise<void> {
+    for (let i = 0; i < 100 && t.readSlots(node).inUse > 0; i += 1) await new Promise((r) => setTimeout(r, 20));
+    expect(t.readSlots(node).inUse).toBe(0);
+  }
+
+  it('is ended after the idle timeout and gives its session back', async () => {
+    const t = new NodeTransport(new LocalPythonLauncher());
+    const error = await unread(t, { idleTimeoutMs: 300 });
+    expect(error).toMatchObject({ statusCode: 504, code: 'STORAGE_NODE_TIMEOUT' });
+    expect(error.message).toMatch(/moved no bytes/);
+    await slotsFreed(t);
+  });
+
+  it('is ended at its total timeout, whatever its reader does', async () => {
+    const t = new NodeTransport(new LocalPythonLauncher());
+    const error = await unread(t, { idleTimeoutMs: 0, timeoutMs: 300 });
+    expect(error).toMatchObject({ statusCode: 504, code: 'STORAGE_NODE_TIMEOUT' });
+    expect(error.message).toMatch(/ran for/);
+    await slotsFreed(t);
   });
 });
 

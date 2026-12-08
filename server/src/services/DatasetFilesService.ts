@@ -31,6 +31,7 @@ import { confineToRoots, defaultDatasetRoots } from './HuggingFacePublishService
 import { datasetUploadRepository } from '../repositories/DatasetUploadRepository.js';
 import { looksLikeNodeStoragePath, type NodeLocation } from '../storage/nodes/nodeUri.js';
 import type { StorageNodeConfig } from '../storage/nodes/nodeConfig.js';
+import { assertMayReadStorageNodes, type NodeReader } from '../storage/nodes/nodeAccess.js';
 
 /** A refusal of a files request: status, stable `code`, a sentence a person can act on. */
 export class DatasetFilesError extends AppError {
@@ -113,8 +114,10 @@ async function rustfs() {
 
 /**
  * Where `dataset`'s files are, or a refusal saying why they cannot be handed out.
+ * `reader` is who asks: a dataset on a storage node is read only by those who
+ * may read the node (`storage/nodes/nodeAccess.ts`).
  */
-export async function locateDatasetFiles(dataset: FilesDataset): Promise<DatasetFilesLocation> {
+export async function locateDatasetFiles(dataset: FilesDataset, reader: NodeReader | null | undefined): Promise<DatasetFilesLocation> {
   if (dataset.kind === 'view') {
     throw new DatasetFilesError('DATASET_IS_VIEW', 'This dataset is a view with no files of its own', 409);
   }
@@ -132,6 +135,7 @@ export async function locateDatasetFiles(dataset: FilesDataset): Promise<Dataset
   }
 
   if (looksLikeNodeStoragePath(stored)) {
+    assertMayReadStorageNodes(reader);
     const { node, location } = (await storageNodes()).resolveDataset(stored);
     return { storage: 'node', node, location };
   }
@@ -308,7 +312,9 @@ export async function statDatasetFile(location: DatasetFilesLocation, path: stri
       throw error;
     }
     if (info.type !== 'file') throw notFound(path);
-    return { size: info.size ?? 0, open: (range, signal) => service.openFile(node, at, range, signal) };
+    const size = info.size ?? 0;
+    // Never more than the size announced: a whole file is the window up to it.
+    return { size, open: (range, signal) => service.openFile(node, at, range ?? { start: 0, end: size - 1 }, signal) };
   }
   if (location.storage === 'local') {
     const { file, size } = await localFile(location.root, path);

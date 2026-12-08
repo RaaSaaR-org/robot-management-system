@@ -1945,6 +1945,26 @@ describe('TASK-514: a dataset on a storage node', () => {
     expect(await datasetService.delete('ds1')).toBe(true);
   });
 
+  it.each([
+    'dgx://gpu-node-1/datasets',
+    'dgx://gpu-node-1/datasets/lab/lerobot/door_v3',
+    'gpu-node-1:/home/robot/datasets/lab',
+  ])('is never created through the generic create with storagePath %s', async (storagePath) => {
+    vi.mocked(robotTypeRepository.findById).mockResolvedValue(makeRobotType());
+    const error = await datasetService.create({ name: 'x', robotTypeId: 'rt1', storagePath } as never).catch((e) => e);
+    expect(error).toMatchObject({ statusCode: 400, code: 'NODE_STORAGE_PATH_REFUSED' });
+    expect(datasetRepository.create).not.toHaveBeenCalled();
+  });
+
+  it('is created by the storage-node register path, as a ready registration', async () => {
+    vi.mocked(robotTypeRepository.findById).mockResolvedValue(makeRobotType());
+    vi.mocked(datasetRepository.create).mockResolvedValue(makeDataset({ id: 'ds-node' }));
+    const storagePath = 'dgx://gpu-node-1/datasets/lab/lerobot/door_v3';
+    await datasetService.createOnStorageNode({ name: 'door_v3', robotTypeId: 'rt1', storagePath, fps: 30, totalFrames: 60 } as never);
+    expect(datasetRepository.create).toHaveBeenCalledWith(expect.objectContaining({ storagePath, status: 'ready', fps: 30, totalFrames: 60 }));
+    await expect(datasetService.createOnStorageNode({ name: 'x', robotTypeId: 'rt1', storagePath: '/data/x' } as never)).rejects.toThrow(/storage-node path/);
+  });
+
   it('refreshes a registered row from info.json and announces it', async () => {
     vi.mocked(datasetRepository.update).mockResolvedValue(makeDataset({ totalFrames: 60 }) as never);
     const events: { type: string }[] = [];

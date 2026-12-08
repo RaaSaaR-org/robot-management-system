@@ -693,6 +693,8 @@ export const handlers = [
     signInRequired: true,
     natsEnabled: false,
     rustfsEnabled: false,
+    // The demo shows the storage-nodes page as a placeholder (TASK-514).
+    storageNodesConfigured: true,
   })),
   http.get('/api/settings', () => HttpResponse.json(DEMO_SETTINGS)),
   http.get('/api/auth/mfa/status', () => HttpResponse.json({

@@ -29,6 +29,8 @@ export interface StorageNode {
   roots: Array<{ name: string; path: string; uri: string }>;
   scan: Array<{ path: string; maxDepth: number; autoRegister: boolean; robotType?: string }>;
   link: StorageNodeLink;
+  /** A probe is still running: `link` and `probe` are the last known state, so ask again shortly. */
+  checking?: boolean;
   probe: {
     at: string;
     hostname: string;

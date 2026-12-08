@@ -14,7 +14,11 @@
  * (`ControlMaster=auto`, socket `<STORAGE_NODE_SSH_CONTROL_DIR>/<node id>`),
  * so after the first a call costs ~50 ms rather than a handshake. sshd allows
  * ten sessions per connection (`MaxSessions`), so each node has two small
- * pools — metadata calls and byte streams — that together stay below it.
+ * pools — metadata calls and file reads — that together stay below it. In
+ * the read pool, long byte streams (a video, a download) never take the last
+ * session: that one is kept for the short reads the episode viewer and
+ * register depend on, so four open cameras cannot lock them out. A stream
+ * that stops moving gives its session back after a while.
  *
  * A node that refused a connection is not asked again for a while (10 s,
  * doubling to 2 min): while that breaker is open a call answers 503
@@ -29,7 +33,7 @@ import { PassThrough, type Readable } from 'stream';
 import { AppError } from '../../utils/errors.js';
 import { logger } from '../../utils/logger.js';
 import type { StorageNodeConfig } from './nodeConfig.js';
-import { HELPER_ERROR_MARKER, REMOTE_HELPER_PY } from './remoteHelper.js';
+import { HELPER_ERROR_MARKER, helperProgram } from './remoteHelper.js';
 
 // ============================================================================
 // ERRORS
@@ -66,12 +70,21 @@ export interface CallOptions {
   force?: boolean;
 }
 
-/** How a helper request becomes a process. Swapped for a local `python3` in tests. */
+/** How a helper call becomes a process; the program and its request go to its stdin. Swapped for a local `python3` in tests. */
 export interface HelperLauncher {
-  launch(node: StorageNodeConfig, encodedRequest: string): ChildProcess;
+  launch(node: StorageNodeConfig): ChildProcess;
+}
+
+export interface StreamOptions {
+  signal?: AbortSignal;
+  /** End the stream when no byte has moved for this long (default 60 s) — a stalled node, or a reader that stopped reading. */
+  idleTimeoutMs?: number;
+  /** End the stream after this long whatever it is doing (none by default). */
+  timeoutMs?: number;
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000;
+const DEFAULT_STREAM_IDLE_MS = 60_000;
 const DEFAULT_MAX_BYTES = 64 * 1024 * 1024;
 const MAX_STDERR = 64 * 1024;
 const SLOT_WAIT_MS = 30_000;
@@ -93,7 +106,6 @@ function envInt(value: string | undefined, fallback: number): number {
 /** The `ssh` argument list for one helper call on `node`. Exported for tests. */
 export function sshArgs(
   node: StorageNodeConfig,
-  encodedRequest: string,
   options: { controlDir?: string | null; connectTimeoutS?: number; persistS?: number } = {},
 ): string[] {
   const args = [
@@ -120,8 +132,8 @@ export function sshArgs(
   if (node.ssh.port) args.push('-p', String(node.ssh.port));
   if (node.ssh.identityFile) args.push('-i', node.ssh.identityFile, '-o', 'IdentitiesOnly=yes');
   const destination = node.ssh.user ? `${node.ssh.user}@${node.ssh.host}` : node.ssh.host;
-  // The remote command is constant apart from the base64 word, which no shell can misread.
-  args.push('--', destination, `${node.python} - '${encodedRequest}'`);
+  // The remote command is constant: program and request arrive on stdin, so nothing a client sent reaches a shell.
+  args.push('--', destination, `${node.python} -`);
   return args;
 }
 
@@ -151,8 +163,8 @@ export class SshLauncher implements HelperLauncher {
     this.controlDir = dir;
   }
 
-  launch(node: StorageNodeConfig, encodedRequest: string): ChildProcess {
-    const args = sshArgs(node, encodedRequest, {
+  launch(node: StorageNodeConfig): ChildProcess {
+    const args = sshArgs(node, {
       controlDir: this.controlDir,
       connectTimeoutS: this.connectTimeoutS,
       persistS: this.persistS,
@@ -165,32 +177,50 @@ export class SshLauncher implements HelperLauncher {
 export class LocalPythonLauncher implements HelperLauncher {
   constructor(private readonly python = process.env.STORAGE_NODE_TEST_PYTHON || 'python3') {}
 
-  launch(_node: StorageNodeConfig, encodedRequest: string): ChildProcess {
-    return spawn(this.python, ['-', encodedRequest], { stdio: ['pipe', 'pipe', 'pipe'] });
+  launch(): ChildProcess {
+    return spawn(this.python, ['-'], { stdio: ['pipe', 'pipe', 'pipe'] });
   }
 }
 
-/** A counting semaphore with a bounded wait. */
-class Slots {
+/**
+ * A counting semaphore with a bounded wait. A caller may ask that `reserve`
+ * slots stay free after it takes one — the long streams do, so the short
+ * reads always find a slot within the same session budget.
+ */
+export class Slots {
   private active = 0;
-  private readonly waiting: Array<() => void> = [];
+  private readonly waiting: Array<{ reserve: number; grant: () => void }> = [];
 
   constructor(private readonly size: number) {}
 
-  async acquire(waitMs: number, signal?: AbortSignal): Promise<() => void> {
-    if (this.active < this.size) {
+  private fits(reserve: number): boolean {
+    return this.active < this.size - reserve;
+  }
+
+  /** Slots in use, for tests. */
+  get inUse(): number {
+    return this.active;
+  }
+
+  async acquire(waitMs: number, signal?: AbortSignal, reserve = 0): Promise<() => void> {
+    if (signal?.aborted) throw abortError();
+    // Whoever waits does not fit; a caller that does fit has a smaller reserve and may go first.
+    if (this.fits(reserve)) {
       this.active += 1;
       return this.releaser();
     }
     return new Promise((resolve, reject) => {
-      const grant = () => {
-        clearTimeout(timer);
-        signal?.removeEventListener('abort', onAbort);
-        this.active += 1;
-        resolve(this.releaser());
+      const entry = {
+        reserve,
+        grant: () => {
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', onAbort);
+          this.active += 1;
+          resolve(this.releaser());
+        },
       };
       const drop = () => {
-        const i = this.waiting.indexOf(grant);
+        const i = this.waiting.indexOf(entry);
         if (i >= 0) this.waiting.splice(i, 1);
       };
       const onAbort = () => {
@@ -204,7 +234,7 @@ class Slots {
         reject(new StorageNodeError('STORAGE_NODE_BUSY', 'The storage node is busy with other requests; try again shortly', 503, { retryAfterSeconds: 2 }));
       }, waitMs);
       signal?.addEventListener('abort', onAbort, { once: true });
-      this.waiting.push(grant);
+      this.waiting.push(entry);
     });
   }
 
@@ -214,8 +244,9 @@ class Slots {
       if (released) return;
       released = true;
       this.active -= 1;
-      const next = this.waiting.shift();
-      if (next) next();
+      // The first waiter that fits now, in arrival order: a short read is not held behind a stream that may not take this slot.
+      const i = this.waiting.findIndex((w) => this.fits(w.reserve));
+      if (i >= 0) this.waiting.splice(i, 1)[0].grant();
     };
   }
 }
@@ -236,6 +267,7 @@ export interface NodeLink {
 
 interface NodeRuntime {
   control: Slots;
+  /** File reads: short ones (`read`) and long streams, which leave one slot to the short ones. */
   streams: Slots;
   link: NodeLink;
   breakerMs: number;
@@ -332,10 +364,9 @@ export class NodeTransport {
   }
 
   private start(node: StorageNodeConfig, request: Record<string, unknown>): ChildProcess {
-    const encoded = Buffer.from(JSON.stringify(request), 'utf8').toString('base64');
-    const child = this.launcher.launch(node, encoded);
+    const child = this.launcher.launch(node);
     child.stdin?.on('error', () => { /* the process died before reading its script; its exit says why */ });
-    child.stdin?.end(REMOTE_HELPER_PY);
+    child.stdin?.end(helperProgram(request));
     return child;
   }
 
@@ -344,18 +375,40 @@ export class NodeTransport {
     const rt = this.runtime(node);
     this.checkBreaker(node, rt, options.force);
     const release = await rt.control.acquire(SLOT_WAIT_MS, options.signal);
+    let stdout: Buffer;
     try {
-      const stdout = await this.collect(node, rt, request, options);
-      const text = stdout.toString('utf8').trim();
-      const last = text.slice(text.lastIndexOf('\n') + 1);
-      try {
-        return JSON.parse(last) as T;
-      } catch {
-        throw new StorageNodeError('STORAGE_NODE_ERROR', `Storage node "${node.id}" answered something that is not the helper's JSON (does a shell profile print to stdout?)`, 502, { nodeId: node.id });
-      }
+      stdout = await this.collect(node, rt, request, options);
     } finally {
       release();
     }
+    const text = stdout.toString('utf8').trim();
+    const last = text.slice(text.lastIndexOf('\n') + 1);
+    try {
+      return JSON.parse(last) as T;
+    } catch {
+      throw new StorageNodeError('STORAGE_NODE_ERROR', `Storage node "${node.id}" answered something that is not the helper's JSON (does a shell profile print to stdout?)`, 502, { nodeId: node.id });
+    }
+  }
+
+  /**
+   * Run a short read and return its bytes: metadata files and the parquet
+   * ranges the episode reader asks for. Bounded by `maxBytes` and the
+   * timeout, and served from the read pool's slot that streams leave free.
+   */
+  async read(node: StorageNodeConfig, request: Record<string, unknown>, options: CallOptions = {}): Promise<Buffer> {
+    const rt = this.runtime(node);
+    this.checkBreaker(node, rt, options.force);
+    const release = await rt.streams.acquire(SLOT_WAIT_MS, options.signal, 0);
+    try {
+      return await this.collect(node, rt, request, options);
+    } finally {
+      release();
+    }
+  }
+
+  /** The read pool of `node`, for tests. */
+  readSlots(node: StorageNodeConfig): Slots {
+    return this.runtime(node).streams;
   }
 
   private collect(node: StorageNodeConfig, rt: NodeRuntime, request: Record<string, unknown>, options: CallOptions): Promise<Buffer> {
@@ -421,11 +474,18 @@ export class NodeTransport {
    * exited cleanly, and is destroyed with the reason when it did not — a file
    * cut short is never handed out as a whole one. Destroying the stream (the
    * client left) kills the call.
+   *
+   * A stream holds one of the node's few SSH sessions for as long as it runs,
+   * so it never takes the read pool's last slot (short reads keep it), and it
+   * is ended with a 504 `STORAGE_NODE_TIMEOUT` once no byte has moved for
+   * `idleTimeoutMs` — a node that stalled, or a reader that stopped reading —
+   * or once it has run for `timeoutMs`. A player that paused asks again with
+   * a Range when it wants more.
    */
-  async stream(node: StorageNodeConfig, request: Record<string, unknown>, options: { signal?: AbortSignal } = {}): Promise<Readable> {
+  async stream(node: StorageNodeConfig, request: Record<string, unknown>, options: StreamOptions = {}): Promise<Readable> {
     const rt = this.runtime(node);
     this.checkBreaker(node, rt, false);
-    const release = await rt.streams.acquire(SLOT_WAIT_MS, options.signal);
+    const release = await rt.streams.acquire(SLOT_WAIT_MS, options.signal, node.maxStreamSessions > 1 ? 1 : 0);
     let child: ChildProcess;
     try {
       child = this.start(node, request);
@@ -436,15 +496,37 @@ export class NodeTransport {
     const body = new PassThrough();
     let stderr = '';
     let done = false;
+    let reason: Error | null = null;
     const kill = () => {
-      if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      child.kill('SIGTERM');
+      setTimeout(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); }, 2000).unref();
     };
+    const stop = (error: Error) => {
+      if (reason || done) return;
+      reason = error;
+      kill();
+      body.destroy(error);
+    };
+    const timedOut = (what: string) => new StorageNodeError(
+      'STORAGE_NODE_TIMEOUT', `Storage node "${node.id}": the stream ${what}; ask again for the rest`, 504,
+      { nodeId: node.id, retryAfterSeconds: 1 },
+    );
+    const idleMs = options.idleTimeoutMs ?? DEFAULT_STREAM_IDLE_MS;
+    const idleTimer = idleMs > 0
+      ? setTimeout(() => stop(timedOut(`moved no bytes for ${Math.round(idleMs / 1000)} s`)), idleMs)
+      : null;
+    const totalTimer = options.timeoutMs && options.timeoutMs > 0
+      ? setTimeout(() => stop(timedOut(`ran for ${Math.round(options.timeoutMs! / 1000)} s`)), options.timeoutMs)
+      : null;
     const onAbort = () => {
       kill();
       body.destroy(abortError());
     };
     options.signal?.addEventListener('abort', onAbort, { once: true });
     child.stdout?.pipe(body, { end: false });
+    // Bytes move only while the reader takes them (the pipe pauses the process otherwise), so this is quiet either way.
+    child.stdout?.on('data', () => idleTimer?.refresh());
     child.stderr?.on('data', (chunk: Buffer) => {
       if (stderr.length < MAX_STDERR) stderr += chunk.toString('utf8');
     });
@@ -452,6 +534,8 @@ export class NodeTransport {
     const finish = (error: Error | null) => {
       if (done) return;
       done = true;
+      if (idleTimer) clearTimeout(idleTimer);
+      if (totalTimer) clearTimeout(totalTimer);
       release();
       options.signal?.removeEventListener('abort', onAbort);
       if (body.destroyed) return;
@@ -460,7 +544,9 @@ export class NodeTransport {
     };
     child.on('error', (error) => finish(new StorageNodeError('STORAGE_NODE_MISCONFIGURED', `Could not run ssh: ${error.message}`, 502, { nodeId: node.id })));
     child.on('close', (code, signal) => {
-      if (code === 0) {
+      if (reason) {
+        finish(reason);
+      } else if (code === 0) {
         this.recordOk(rt);
         finish(null);
       } else if (signal) {

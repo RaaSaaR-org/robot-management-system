@@ -112,15 +112,22 @@ kind of path:
 
 - **Episode viewer.** `datasets.routes.ts` reads episodes, frames and video
   through the same v3.0 reader it uses for RustFS. Parquet footers and row
-  groups come over ranged reads, and the mp4 window over a ranged stream.
+  groups come over ranged reads, and the mp4 window over a ranged stream. A
+  video answer carries at most 8 MiB: a player's open `bytes=0-` gets a 206
+  of the first 8 MiB, and it asks for the next window when it needs it.
 - **File listing and download.** `GET /api/datasets/:id/files` and
   `/files/content` (`DatasetFilesService`), and so `rmsctl datasets download`,
   work unchanged.
 - **Delete.** Deleting a node dataset removes the **registration only**. Files
   on a DGX are never deleted by the RMS (`DatasetService.delete`).
+- **Create.** A node dataset row comes only from register (or auto-register).
+  `POST /api/datasets` refuses a `dgx://` or `node:/abs` `storagePath` with
+  400 `NODE_STORAGE_PATH_REFUSED`, and a row that names a whole root rather
+  than a directory inside it is never read (409 `NODE_ROOT_NOT_A_DATASET`).
 
 In the app, `/datasets/storage` (the "Storage nodes" button on the Datasets
-page) shows each node's status and free space. It lists what the scan found,
+page, shown when the server has a node and, with multi-tenancy on, to a
+super-admin only) shows each node's status and free space. It lists what the scan found,
 lets you register a dataset with one click, and has a file browser with
 download, a node-side SHA-256 and "copy `dgx://` URI".
 
@@ -179,8 +186,12 @@ Each entry takes:
   The default is one entry per root, without auto-register.
 - `maxControlSessions` and `maxStreamSessions`: default 4 each.
 
-A root may not be `/`, a system directory or a home directory itself. Use a
-directory inside it.
+A root may not be `/`, a home directory, or a parent such as `/var`, `/opt`,
+`/mnt` or `/tmp` itself; use a directory inside it. It may not be in or under
+a system tree at all: `/etc`, `/proc`, `/sys`, `/dev`, `/boot`, `/usr`,
+`/bin`, `/sbin`, `/lib*`, `/root`, `/var/lib`, `/var/run`. The helper applies
+the same rule to the root's real path on the node, so a root that is a
+symlink to `/` or into `/etc` is refused there (403 `ROOT_FORBIDDEN`).
 
 Environment variables (all optional):
 
@@ -198,19 +209,23 @@ Environment variables (all optional):
 ## 5. API
 
 These routes are behind the server's auth. With multi-tenancy on, they need
-`super-admin`, because a node is a platform resource, not a tenant's.
+`super-admin`, because a node is a platform resource, not a tenant's. The
+same rule holds where a registered node dataset is read through the dataset
+endpoints (files, episodes, frames, video): with multi-tenancy on, anyone but
+a super-admin gets 403 `STORAGE_NODE_FORBIDDEN`. Scanning (`POST …/scan`, or
+`?refresh=1` on `GET …/datasets`) and registering need `member`.
 
 | Method | Path | What |
 |---|---|---|
-| GET | `/api/storage-nodes` | `{nodes, configErrors}`. Each node has `link` (online / unreachable / unknown, last error) and `probe` (hostname, python, free and total bytes per root). `?refresh=1` probes now; otherwise probes are reused for 30 s |
+| GET | `/api/storage-nodes` | `{nodes, configErrors}`. Each node has `link` (online / unreachable / unknown, last error) and `probe` (hostname, python, free and total bytes per root). A node is probed when it was last asked more than 30 s ago, failed asks included; `?refresh=1` probes now, past an open breaker. The answer waits at most 2 s for probes: a node still being probed comes back with `checking: true` and its last known state, so ask again |
 | GET | `/api/storage-nodes/:node` | One node |
 | GET | `/api/storage-nodes/:node/datasets` | The last scan, cached 5 min; `?refresh=1` scans now. Each item has `uri`, `path`, `kind` (`lerobot` or `raw`), size, `settled`, `lerobot{…}` or `episodes`/`episodesDone`, and `registered{datasetId, name, stale}` |
 | POST | `/api/storage-nodes/:node/scan` | Scan now |
 | GET | `/api/storage-nodes/:node/browse?path=<root>/<rel>&after=&limit=` | One page of a directory (byte-sorted, `nextCursor`) |
 | GET | `/api/storage-nodes/:node/stat?path=` | One entry |
-| GET, HEAD | `/api/storage-nodes/:node/content?path=[&download=1]` | The file's bytes, streamed from the node. Supports `Range` (206/416) |
-| GET | `/api/storage-nodes/:node/checksum?path=` | `{sha256, size}`, computed **on the node** |
-| POST | `/api/storage-nodes/:node/register` | Body `{path` or `uri, name?, description?, robotTypeId?, skillId?}`. Creates a Dataset row (201) from `meta/info.json`, or refreshes the numbers of the row that already points there (200). Returns 422 `NOT_A_LEROBOT_DATASET`, or 422 `ROBOT_TYPE_REQUIRED` with the list to pick from |
+| GET, HEAD | `/api/storage-nodes/:node/content?path=[&download=1]` | The file's bytes, streamed from the node. Supports `Range` (206/416). With `download=1`, `Content-Disposition` has an ASCII `filename` and the exact name as `filename*` |
+| GET | `/api/storage-nodes/:node/checksum?path=` | `{sha256, size}`, computed **on the node**; a client that leaves ends the hash there |
+| POST | `/api/storage-nodes/:node/register` | Body `{path` or `uri, name?, description?, robotTypeId?, skillId?}`. Creates a Dataset row (201) from `meta/info.json`, or refreshes the numbers of the row that already points there (200). Returns 422 `NOT_A_LEROBOT_DATASET`, 422 `ROBOT_TYPE_REQUIRED` with the list to pick from, or 404 `ROBOT_TYPE_NOT_FOUND` / `SKILL_NOT_FOUND` |
 | POST | `/api/storage-nodes/auto-register` | Run one auto-register pass now |
 | GET | `/api/storage-nodes/resolve?uri=` | Stat of a `dgx://` or legacy path |
 
@@ -224,7 +239,11 @@ Errors are `{error, code, …}`:
 | `STORAGE_NODE_MISCONFIGURED` | 502 | E.g. python missing |
 | `STORAGE_NODE_NOT_FOUND`, `NOT_FOUND`, `UNKNOWN_ROOT` | 404 | |
 | `INVALID_PATH` | 400 | |
+| `STORAGE_NODE_FORBIDDEN` | 403 | Multi-tenancy is on and the caller is not a super-admin |
+| `ROOT_FORBIDDEN` | 403 | The root's real path on the node is a system or home directory |
 | `STORAGE_NODE_NOT_CONFIGURED` | 409 | A dataset points at a node this server does not know |
+| `NODE_ROOT_NOT_A_DATASET` | 409 | A dataset row names a whole root |
+| `FILE_CHANGED` | 409 | The file is shorter than the range asked for |
 
 ## 6. How it works
 
@@ -233,12 +252,15 @@ Errors are `{error, code, …}`:
 Every call is
 
 ```
-ssh <options> <host> "python3 - '<base64 JSON request>'"
+ssh <options> <host> "python3 -"
 ```
 
-with the helper script piped to stdin. The helper is stdlib-only (Python
-3.8+), so nothing is installed on the DGX, and a new helper version needs no
-deploy.
+with the helper script piped to stdin, followed by one line
+`main('<base64 JSON request>')`. The remote command is constant, so no request
+data reaches a shell, and a request of any size fits (a scan carries the
+cached sizes of every raw set it last saw; as an argument that would hit the
+kernel's argv limit). The helper is stdlib-only (Python 3.8+), so nothing is
+installed on the DGX, and a new helper version needs no deploy.
 
 The SSH options are:
 
@@ -248,9 +270,15 @@ The SSH options are:
 - `ControlMaster=auto` with `ControlPersist`, so all calls to a node share
   one TCP connection
 
-**Sessions.** Each node has two queues, 4 control calls and 4 streams. That
-keeps under sshd's default `MaxSessions 10`, and a long download cannot
-starve a listing.
+**Sessions.** Each node has two queues, 4 control calls and 4 file reads.
+That keeps under sshd's default `MaxSessions 10`, and a long download cannot
+starve a listing. In the read queue, long streams (a video window, a
+download) never take the last slot: short reads (metadata, the parquet ranges
+of the episode viewer, register's `meta/info.json`) always have one, so four
+open cameras cannot lock them out. A stream that moves no bytes for 60 s (15 s
+for a video window, which also ends after 120 s) is ended with 504
+`STORAGE_NODE_TIMEOUT` and gives its slot back; a paused player asks again
+with a `Range`.
 
 **Exit codes** map to HTTP errors:
 
@@ -261,13 +289,15 @@ starve a listing.
 | 127 | Python is missing (502) |
 
 **Circuit breaker.** After an unreachable answer, calls to that node fail fast
-for 10 s, then 20 s, and so on up to 120 s. The status probe still goes
-through, so the page shows when the node comes back. Other nodes are
-unaffected.
+for 10 s, then 20 s, and so on up to 120 s. The status probe respects it too,
+and asks again once it closes; an explicit `?refresh=1` asks at once. Other
+nodes are unaffected.
 
 **Streams.** The response stream only ends cleanly when ssh exits 0;
 otherwise it is destroyed with the error. A client that goes away kills its
-ssh process.
+ssh process. A read never goes past the size the file had when the helper
+opened it, and a whole-file answer is the window up to the size the server
+announced, so a file still being written cannot overrun `Content-Length`.
 
 ### Helper
 
@@ -280,7 +310,9 @@ Inside a root it hides and refuses:
 - `.ssh`, `.gnupg`, `.aws`, `.docker`, `.kube`, `.password-store`
 - `.env*` and `*.secrets`
 
-It reports, rather than follows, symlinks that leave the root.
+It reports, rather than follows, symlinks that leave the root. The scanner
+does not follow them either: a `meta/`, an `episode_*` directory or a
+`meta.json` that links out of the root is not read.
 
 ### Scan
 
@@ -299,7 +331,9 @@ The scanner walks the scan paths up to `maxDepth` and recognises two shapes:
 
   A full size walk of a big raw set takes seconds, so each set's size is
   cached under a stamp (directory mtime, episode count, `DONE` count). It is
-  recomputed only when the stamp changes and the time budget allows.
+  recomputed only when the stamp changes and the time budget allows. Only the
+  sets the latest scan saw are kept, so a deleted set is not sent with every
+  scan from then on.
 
 ### Auto-register
 
@@ -367,11 +401,16 @@ the DGX through the Pi's stream, with no temp copy.
 - **Fenced.** Every path is confined to a configured root by real path. Root
   candidates like `/`, `/etc` or a bare home directory are refused at config
   load. Secret-shaped names are hidden and refused.
-- **Validated input.** Requests to the helper are a base64 JSON argument, and
+- **Validated input.** Requests to the helper are base64 JSON on stdin, and
   no request data ever reaches a shell. Host, user and python strings are
   validated against strict patterns.
 - **Operator-only config.** Nodes come only from config, and the API cannot
-  add one. With multi-tenancy on, only `super-admin` reaches the routes.
+  add one. With multi-tenancy on, only `super-admin` reaches the routes or
+  reads a node dataset's files through the dataset endpoints.
+- **Rows only from register.** A node dataset row is created only by
+  register, which confines the path to a root and reads `meta/info.json`
+  first; the generic dataset create refuses node paths, and a row naming a
+  bare root is never read.
 - **Private data stays put.** Bytes go DGX → Pi → the authenticated client
   in the same network or VPN. Nothing goes to a cloud service.
 
@@ -405,7 +444,8 @@ other node. The RMS does not replicate data.
 | What breaks | What you see |
 |---|---|
 | DGX off or network down | The node shows Unreachable with the ssh error, and its calls answer 503 with `Retry-After` after one failed attempt. The Pi stays responsive |
-| sshd at its session limit | Calls queue on the Pi, at most 4+4 per node. After 30 s they answer 503 `STORAGE_NODE_BUSY` |
+| sshd at its session limit | Calls queue on the Pi, at most 4+4 per node. After 30 s they answer 503 `STORAGE_NODE_BUSY`. Short reads always keep one read slot |
+| A node hangs | `GET /api/storage-nodes` still answers within 2 s, the node marked `checking` until its probe times out (15 s) |
 | Slow or huge directory | Listings are paginated (≤5000 per page), walks are capped (100k entries by default), and scans have a time budget |
 | Dataset being written | Shows "Being written" and is not auto-registered |
 | Dataset deleted on the DGX | Its row stays. Reads answer 404, and the scan no longer lists it |

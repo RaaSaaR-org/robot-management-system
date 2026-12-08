@@ -78,20 +78,40 @@ const SSH_HOST_PATTERN = /^[A-Za-z0-9_.][A-Za-z0-9_.:%-]{0,252}$/;
 const SSH_USER_PATTERN = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}$/;
 const PYTHON_PATTERN = /^[A-Za-z0-9_./-]{1,128}$/;
 
-/** Directories that must never be a root: the whole disk, a home, system trees. */
-const FORBIDDEN_ROOTS = new Set(['/', '/home', '/Users', '/etc', '/usr', '/bin', '/sbin', '/lib', '/lib64',
-  '/proc', '/sys', '/dev', '/boot', '/var', '/run', '/opt', '/srv', '/tmp', '/mnt', '/media']);
+/**
+ * Directories that must never be a root themselves, though a directory inside
+ * one may be (`/mnt/nvme/datasets`, `/opt/lab/data`): the whole disk and the
+ * parents datasets are usually kept under.
+ */
+export const FORBIDDEN_ROOTS: readonly string[] = ['/', '/home', '/Users', '/var', '/run', '/opt', '/srv', '/tmp',
+  '/mnt', '/media', '/private', '/private/var', '/private/tmp'];
+
+/**
+ * System trees no root may be in or under: configuration, kernel interfaces,
+ * devices, programs and libraries, the superuser's home, and service state
+ * (`/var/lib` holds databases and container images, never a dataset).
+ */
+export const FORBIDDEN_ROOT_TREES: readonly string[] = ['/etc', '/proc', '/sys', '/dev', '/boot', '/usr', '/bin',
+  '/sbin', '/lib', '/lib32', '/lib64', '/libx32', '/root', '/var/lib', '/var/run', '/private/etc', '/System', '/Library'];
 
 export const DEFAULT_SCAN_DEPTH = 3;
 export const MAX_SCAN_DEPTH = 6;
 
-/** Why a root path is refused, or null. */
+/**
+ * Why a root path is refused, or null. The node's helper applies the same
+ * rule to the root's real path, so a root that is a symlink to `/` or into
+ * `/etc` is refused there even though its configured spelling passes here.
+ */
 export function forbiddenRootReason(path: string): string | null {
   const normalized = posix.normalize(path).replace(/\/+$/, '') || '/';
   if (!normalized.startsWith('/')) return 'must be an absolute path on the node';
-  if (FORBIDDEN_ROOTS.has(normalized)) return 'is a system directory or the whole disk';
+  if (FORBIDDEN_ROOTS.includes(normalized)) return 'is a system directory or the whole disk';
+  if (normalized === '/root' || normalized.startsWith('/root/')) return "is the superuser's home directory or inside it";
+  if (FORBIDDEN_ROOT_TREES.some((tree) => normalized === tree || normalized.startsWith(`${tree}/`))) {
+    return 'is a system directory or inside one';
+  }
   // A user's home holds their keys and secrets; a root is a directory inside it.
-  if (/^\/(home|Users)\/[^/]+$/.test(normalized) || normalized === '/root') return 'is a home directory';
+  if (/^\/(home|Users)\/[^/]+$/.test(normalized)) return 'is a home directory';
   return null;
 }
 

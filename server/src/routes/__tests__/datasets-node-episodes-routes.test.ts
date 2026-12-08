@@ -17,6 +17,14 @@ import { join } from 'path';
 import { FRAME_FIELDS, frameRows, parquetBuffer } from '../../services/lerobot/__tests__/parquetFixtures.js';
 
 const datasets = vi.hoisted(() => ({ get: vi.fn() }));
+const flags = vi.hoisted(() => ({ multiTenancy: false }));
+
+vi.mock('../../config/features.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../config/features.js')>()),
+  get MULTI_TENANCY_ENABLED() {
+    return flags.multiTenancy;
+  },
+}));
 
 vi.mock('../../services/DatasetService.js', () => ({
   datasetService: { get: datasets.get, on: vi.fn(), off: vi.fn(), emit: vi.fn() },
@@ -26,13 +34,15 @@ vi.mock('../../repositories/DatasetEpisodeFlagRepository.js', () => ({
   datasetEpisodeFlagRepository: { flaggedIndices: vi.fn(async () => new Set([2])) },
 }));
 
-import { datasetRoutes } from '../datasets.routes.js';
+import { datasetRoutes, NODE_VIDEO_WINDOW_BYTES } from '../datasets.routes.js';
 import { storageNodeService } from '../../services/StorageNodeService.js';
 import { parseStorageNodes } from '../../storage/nodes/nodeConfig.js';
 import { LocalPythonLauncher, NodeTransport } from '../../storage/nodes/nodeTransport.js';
 
 const INFO = { codebase_version: 'v3.0', fps: 30, total_episodes: 6, total_frames: 60, chunks_size: 1000 };
 const VIDEO = Buffer.from('0123456789abcdef');
+/** Longer than one node video window. */
+const LONG_VIDEO = Buffer.from(Array.from({ length: NODE_VIDEO_WINDOW_BYTES + 1024 * 1024 }, (_, i) => i % 253));
 let base: string;
 
 const DATASET = {
@@ -75,6 +85,7 @@ beforeAll(async () => {
   put('meta/episodes/chunk-000/file-000.parquet', await parquetBuffer(episodeFields, episodes, { rowGroupSize: 2 }));
   put('data/chunk-000/file-000.parquet', await parquetBuffer(FRAME_FIELDS, episodes.flatMap((e) => frameRows(e.episode_index, 10, 31)), { rowGroupSize: 10 }));
   put('videos/observation.images.head/chunk-000/file-000.mp4', VIDEO);
+  put('videos/observation.images.wrist/chunk-000/file-000.mp4', LONG_VIDEO);
 
   storageNodeService.configure({
     ...parseStorageNodes({ nodes: [{ id: 'local-node', ssh: 'localhost', roots: { datasets: join(base, 'datasets') } }] }),
@@ -88,11 +99,23 @@ afterAll(() => {
   rmSync(base, { recursive: true, force: true });
 });
 
+/** The signed-in user is a `member` unless a test names another role in `x-test-role`. */
 function app() {
   const a = express();
+  a.use((req, _res, next) => {
+    (req as express.Request & { user?: unknown }).user = { id: 'u-1', email: 'u@lab', name: 'U', role: req.header('x-test-role') ?? 'member', tenantId: 'default' };
+    next();
+  });
   a.use('/api/datasets', datasetRoutes);
   return a;
 }
+
+const binary = (r: request.Test) =>
+  r.buffer(true).parse((res, cb) => {
+    const chunks: Buffer[] = [];
+    res.on('data', (c: Buffer) => chunks.push(c));
+    res.on('end', () => cb(null, Buffer.concat(chunks)));
+  });
 
 describe('a v3.0 dataset on a storage node in the episode viewer', () => {
   it('lists its episodes from the node, with flags and video windows', async () => {
@@ -122,6 +145,37 @@ describe('a v3.0 dataset on a storage node in the episode viewer', () => {
     expect(res.status).toBe(206);
     expect(res.headers['content-range']).toBe(`bytes 2-5/${VIDEO.length}`);
     expect((res.body as Buffer).toString()).toBe('2345');
+  });
+
+  it("answers a player's open range with one window of the file, as a 206, so a camera never holds the node for the whole file", async () => {
+    const url = '/api/datasets/ds-dgx/episodes/3/video/observation.images.wrist?chunk=0&file=0';
+    const open = await binary(request(app()).get(url).set('Range', 'bytes=0-')).expect(206);
+    expect(open.headers['content-range']).toBe(`bytes 0-${NODE_VIDEO_WINDOW_BYTES - 1}/${LONG_VIDEO.length}`);
+    expect(Buffer.compare(open.body, LONG_VIDEO.subarray(0, NODE_VIDEO_WINDOW_BYTES))).toBe(0);
+
+    const next = await binary(request(app()).get(url).set('Range', `bytes=${NODE_VIDEO_WINDOW_BYTES}-`)).expect(206);
+    expect(next.headers['content-range']).toBe(`bytes ${NODE_VIDEO_WINDOW_BYTES}-${LONG_VIDEO.length - 1}/${LONG_VIDEO.length}`);
+    expect(Buffer.compare(next.body, LONG_VIDEO.subarray(NODE_VIDEO_WINDOW_BYTES))).toBe(0);
+
+    const none = await binary(request(app()).get(url)).expect(206);
+    expect(none.headers['content-length']).toBe(String(NODE_VIDEO_WINDOW_BYTES));
+  });
+
+  it('with multi-tenancy on, reads a node dataset for a super-admin only', async () => {
+    flags.multiTenancy = true;
+    try {
+      for (const path of ['/episodes', '/episodes/3/frames', '/episodes/3/video/observation.images.head?chunk=0&file=0']) {
+        const res = await request(app()).get(`/api/datasets/ds-dgx${path}`).set('x-test-role', 'member').expect(403);
+        expect(res.body.code).toBe('STORAGE_NODE_FORBIDDEN');
+      }
+      await request(app()).get('/api/datasets/ds-dgx/episodes').set('x-test-role', 'super-admin').expect(200);
+      await request(app()).get('/api/datasets/ds-dgx/episodes/3/frames').set('x-test-role', 'super-admin').expect(200);
+      // The episode table and frames are cached now; the cache does not answer a member either.
+      await request(app()).get('/api/datasets/ds-dgx/episodes').set('x-test-role', 'member').expect(403);
+      await request(app()).get('/api/datasets/ds-dgx/episodes/3/frames').set('x-test-role', 'member').expect(403);
+    } finally {
+      flags.multiTenancy = false;
+    }
   });
 
   it('answers 409 with a code when the node is not configured here', async () => {

@@ -30,6 +30,7 @@ import {
 } from '../services/DatasetFilesService.js';
 import { isOperationalError } from '../utils/errors.js';
 import { StorageNodeError } from '../storage/nodes/nodeTransport.js';
+import type { AuthenticatedRequest } from '../middleware/auth.middleware.js';
 import { sendFailure } from '../utils/routeErrors.js';
 import { answeredFileFailure, parseFileRange, sendStoredFile } from '../utils/fileResponse.js';
 
@@ -83,7 +84,7 @@ datasetFileRoutes.get('/:id/files', async (req: Request, res: Response) => {
     const after = rawAfter ? checkCursor(rawAfter) : undefined;
 
     const dataset = await datasetOr404(req.params.id);
-    const location = await locateDatasetFiles(dataset);
+    const location = await locateDatasetFiles(dataset, (req as AuthenticatedRequest).user);
     const page = await listDatasetFiles(dataset.id, location, { after, limit });
     res.json({
       datasetId: dataset.id,
@@ -113,7 +114,7 @@ datasetFileRoutes.get('/:id/files/content', async (req: Request, res: Response) 
   try {
     const path = checkFilePath(req.query.path);
     const dataset = await datasetOr404(req.params.id);
-    const location = await locateDatasetFiles(dataset);
+    const location = await locateDatasetFiles(dataset, (req as AuthenticatedRequest).user);
     const file = await statDatasetFile(location, path);
 
     await sendStoredFile(req, res, file, {

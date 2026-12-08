@@ -1,21 +1,27 @@
 /**
  * @file remoteHelper.ts
- * @description The read-only program a storage node runs for every request (`ssh <node> python3 - <args>`)
+ * @description The read-only program a storage node runs for every request (`ssh <node> python3 -`, program and request on stdin)
  * @feature storage
  *
- * Nothing is installed on a node: this script travels on stdin with each call
- * and its arguments travel as ONE base64 word of JSON, so no path a client
- * sent is ever seen by the node's shell. It can only read — there is no op
- * that writes, moves or deletes — and it resolves every path against the
- * realpath of the root it was given, refusing anything that ends up outside
- * (a `..`, a symlink out of the root) and the usual secret stores even inside
- * one (`.ssh`, `.gnupg`, `.env*`).
+ * Nothing is installed on a node: this script travels on stdin with each call,
+ * and so does the request — one base64 word of JSON in the closing
+ * `main('…')` line ({@link helperProgram}) — so no path a client sent is ever
+ * seen by the node's shell, and a request of any size fits (an argument would
+ * hit the kernel's argv limit). It can only read — there is no op that
+ * writes, moves or deletes — and it resolves every path against the realpath
+ * of the root it was given, refusing anything that ends up outside (a `..`, a
+ * symlink out of the root) and the usual secret stores even inside one
+ * (`.ssh`, `.gnupg`, `.env*`). A root whose real path is a system or home
+ * directory (a symlink to `/`, say) is refused as a whole, by the same rule
+ * the server applies to the configured spelling.
  *
  * Python 3.8+, stdlib only. Errors go to stderr as one `NEODEM-ERR {json}`
  * line with exit code 2; exit 255 stays ssh's own "could not connect".
  *
  * Ops: probe · scan · list · walk · stat · read · sha256.
  */
+
+import { FORBIDDEN_ROOTS, FORBIDDEN_ROOT_TREES } from './nodeConfig.js';
 
 export const REMOTE_HELPER_VERSION = 1;
 
@@ -27,6 +33,8 @@ import base64, hashlib, json, os, platform, socket, stat, sys, time
 
 VERSION = ${REMOTE_HELPER_VERSION}
 DENY_SEGMENTS = {".ssh", ".gnupg", ".aws", ".docker", ".kube", ".password-store"}
+FORBIDDEN_ROOTS = set(${JSON.stringify(FORBIDDEN_ROOTS)})
+FORBIDDEN_TREES = ${JSON.stringify(FORBIDDEN_ROOT_TREES)}
 CHUNK = 1 << 20
 
 
@@ -40,8 +48,20 @@ def denied(name):
     return name in DENY_SEGMENTS or name.startswith(".env") or name.endswith(".secrets")
 
 
+def forbidden_root(real):
+    """The server's forbiddenRootReason, on a root's REAL path: a root that is a link to / is still /."""
+    if real in FORBIDDEN_ROOTS:
+        return True
+    parts = real.split("/")
+    if len(parts) == 3 and parts[1] in ("home", "Users") and parts[2]:
+        return True
+    return any(real == t or real.startswith(t + "/") for t in FORBIDDEN_TREES)
+
+
 def root_real(path):
     real = os.path.realpath(path)
+    if forbidden_root(real):
+        fail(403, "ROOT_FORBIDDEN", "root resolves to a system or home directory on the node: " + path)
     if not os.path.isdir(real):
         fail(404, "ROOT_MISSING", "root directory does not exist on the node: " + path)
     return real
@@ -49,6 +69,11 @@ def root_real(path):
 
 def inside(real, base):
     return real == base or real.startswith(base.rstrip("/") + "/")
+
+
+def inside_root(base, path):
+    """True when path exists and its real location stays inside the root (a link out of it is not followed)."""
+    return os.path.exists(path) and inside(os.path.realpath(path), base)
 
 
 def resolve(root, rel):
@@ -108,6 +133,10 @@ def op_probe(req):
         item = {"name": r["name"], "path": r["path"]}
         try:
             real = os.path.realpath(r["path"])
+            if forbidden_root(real):
+                item.update({"exists": False, "error": "resolves to a system or home directory, so it is refused"})
+                roots.append(item)
+                continue
             vfs = os.statvfs(real)
             item.update({"exists": os.path.isdir(real), "totalBytes": vfs.f_blocks * vfs.f_frsize,
                          "freeBytes": vfs.f_bavail * vfs.f_frsize})
@@ -202,18 +231,26 @@ def open_regular(req):
 def op_read(req):
     real = open_regular(req)
     offset = max(0, int(req.get("offset", 0)))
-    remaining = int(req.get("length", -1))
+    length = int(req.get("length", -1))
+    limit = int(req.get("maxBytes", -1))
     out = sys.stdout.buffer
     try:
         with open(real, "rb") as f:
+            # Never past the size the file had when it was opened: a file still being
+            # written must not outgrow a length the server has already promised.
+            available = max(0, os.fstat(f.fileno()).st_size - offset)
+            if length > available:
+                fail(409, "FILE_CHANGED", "the file is shorter than the range asked for; it changed since it was looked at")
+            remaining = available if length < 0 else length
+            if limit >= 0 and remaining > limit:
+                fail(413, "FILE_TOO_LARGE", "the file is larger than %d bytes" % limit)
             f.seek(offset)
-            while remaining != 0:
-                chunk = f.read(CHUNK if remaining < 0 else min(CHUNK, remaining))
+            while remaining > 0:
+                chunk = f.read(min(CHUNK, remaining))
                 if not chunk:
                     break
                 out.write(chunk)
-                if remaining > 0:
-                    remaining -= len(chunk)
+                remaining -= len(chunk)
             out.flush()
     except BrokenPipeError:
         os._exit(0)
@@ -236,7 +273,10 @@ def op_sha256(req):
     return {"sha256": h.hexdigest(), "size": size, "mtime": os.stat(real).st_mtime}
 
 
-def small_json(path, limit=2 * 1024 * 1024):
+def small_json(base, path, limit=2 * 1024 * 1024):
+    """A small JSON file inside the root, parsed, with its SHA-256; None for anything else (a link out of the root too)."""
+    if not inside_root(base, path):
+        return None
     try:
         if os.path.getsize(path) > limit:
             return None
@@ -272,13 +312,13 @@ def is_dir_entry(e):
 
 
 def lerobot_item(base, d, now, settle, locks):
-    got = small_json(os.path.join(d, "meta", "info.json"))
+    got = small_json(base, os.path.join(d, "meta", "info.json"))
     info, info_sha = got if got else (None, None)
     files, truncated = walk_files(base, d, 200000)
     size = sum(f[1] for f in files)
     newest = max([f[2] for f in files] + [os.stat(d).st_mtime])
     lock_path = d.rstrip("/") + ".lock"
-    lock_file = os.path.exists(lock_path) or os.path.exists(os.path.join(d, ".lock"))
+    lock_file = inside_root(base, lock_path) or inside_root(base, os.path.join(d, ".lock"))
     lock_held = False
     if lock_file:
         for p in (lock_path, os.path.join(d, ".lock")):
@@ -309,10 +349,10 @@ def raw_item(base, d, eps, known, deadline):
     st = os.stat(d)
     done = 0
     for e in eps:
-        if os.path.exists(os.path.join(e.path, "DONE")):
+        if inside_root(base, os.path.join(e.path, "DONE")):
             done += 1
     first = sorted(eps, key=lambda e: byte_key(e.name))[0]
-    got = small_json(os.path.join(first.path, "meta.json"), 256 * 1024)
+    got = small_json(base, os.path.join(first.path, "meta.json"), 256 * 1024)
     sample = None
     if got and isinstance(got[0], dict):
         m = got[0]
@@ -344,6 +384,9 @@ def op_scan(req):
         if t["root"] not in roots:
             continue
         base = os.path.realpath(roots[t["root"]])
+        if forbidden_root(base):
+            errors.append({"path": t["root"], "error": "root resolves to a system or home directory, so it is refused"})
+            continue
         if not os.path.isdir(base):
             errors.append({"path": t["root"], "error": "root directory does not exist"})
             continue
@@ -365,10 +408,12 @@ def op_scan(req):
             names = {e.name for e in entries}
             item = None
             try:
-                if "meta" in names and os.path.isfile(os.path.join(d, "meta", "info.json")):
+                info_path = os.path.join(d, "meta", "info.json")
+                if "meta" in names and inside_root(base, info_path) and os.path.isfile(info_path):
                     item = lerobot_item(base, d, now, settle, locks)
                 else:
-                    eps = [e for e in entries if e.name.startswith("episode_") and is_dir_entry(e)]
+                    eps = [e for e in entries if e.name.startswith("episode_") and is_dir_entry(e)
+                           and inside(os.path.realpath(e.path), base)]
                     if eps:
                         item = raw_item(base, d, eps, known.get(key), deadline)
             except OSError as e:
@@ -396,11 +441,13 @@ OPS = {"probe": op_probe, "list": op_list, "walk": op_walk, "stat": op_stat, "re
        "sha256": op_sha256, "scan": op_scan}
 
 
-def main():
+def main(encoded):
     try:
-        req = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
-    except (IndexError, ValueError):
-        fail(400, "BAD_REQUEST", "the helper takes one base64 JSON argument")
+        req = json.loads(base64.b64decode(encoded).decode("utf-8"))
+    except (TypeError, ValueError):
+        fail(400, "BAD_REQUEST", "the helper takes one base64 JSON request")
+    if not isinstance(req, dict):
+        fail(400, "BAD_REQUEST", "the request is not a JSON object")
     op = OPS.get(req.get("op"))
     if op is None:
         fail(400, "UNKNOWN_OP", "unknown op")
@@ -408,7 +455,16 @@ def main():
     if result is not None:
         sys.stdout.write(json.dumps(result, separators=(",", ":")) + "\n")
         sys.stdout.flush()
-
-
-main()
 `;
+
+/**
+ * What a node's `python3 -` reads on stdin for one request: the helper, then
+ * one line that runs it on the request. Python parses all of stdin before it
+ * runs any of it, so the request cannot be read from stdin at run time; it is
+ * a base64 literal instead, which no quote, newline or path inside it can
+ * break out of.
+ */
+export function helperProgram(request: Record<string, unknown>): string {
+  const encoded = Buffer.from(JSON.stringify(request), 'utf8').toString('base64');
+  return `${REMOTE_HELPER_PY}\nmain('${encoded}')\n`;
+}

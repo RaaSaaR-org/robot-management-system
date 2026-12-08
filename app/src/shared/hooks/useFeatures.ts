@@ -25,6 +25,12 @@ export interface FeatureFlags {
   signInRequired: boolean;
   natsEnabled: boolean;
   rustfsEnabled: boolean;
+  /**
+   * The server has at least one storage node (a GPU box whose datasets stay
+   * on its disk, TASK-514), so its page is worth offering. With multi-tenancy
+   * on, only a super-admin may open it.
+   */
+  storageNodesConfigured: boolean;
 }
 
 interface FeaturesState {
@@ -42,6 +48,7 @@ const DEFAULT_FLAGS: FeatureFlags = {
   signInRequired: true,
   natsEnabled: false,
   rustfsEnabled: false,
+  storageNodesConfigured: false,
 };
 
 // One request at a time. A second caller joins it instead of returning early,

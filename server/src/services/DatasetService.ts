@@ -138,7 +138,7 @@ import type {
 } from './lerobot/validateDataset.js';
 import { prisma } from '../database/index.js';
 import { STANDARD_ROBOT_TYPES } from '../database/seedStandardRobotTypes.js';
-import { ConflictError, NotFoundError, ServiceUnavailableError } from '../utils/errors.js';
+import { AppError, ConflictError, NotFoundError, ServiceUnavailableError } from '../utils/errors.js';
 import {
   datasetViewService,
   DatasetViewError,
@@ -739,9 +739,39 @@ export class DatasetService extends EventEmitter {
   // ============================================================================
 
   /**
-   * Create a new dataset record
+   * Create a new dataset record.
+   *
+   * Never one on a storage node (`dgx://…` or `node:/abs`, TASK-514): the row's
+   * `storagePath` is what the files endpoints read, and a path a client typed
+   * could name any directory on a GPU box — its whole root included. Those rows
+   * come from {@link createOnStorageNode} alone, behind
+   * `POST /api/storage-nodes/:nodeId/register`, which checks the path against
+   * the node's roots and reads its `meta/info.json` first.
    */
   async create(dto: CreateDatasetDto): Promise<DatasetResponse> {
+    if (typeof dto.storagePath === 'string' && looksLikeNodeStoragePath(dto.storagePath)) {
+      throw new AppError(
+        'A dataset on a storage node is registered with POST /api/storage-nodes/:nodeId/register, not created here',
+        400,
+        'NODE_STORAGE_PATH_REFUSED',
+      );
+    }
+    return this.insertDataset(dto);
+  }
+
+  /**
+   * Register a dataset that stays on a storage node (`storagePath` `dgx://…`).
+   * For `StorageNodeService.register` only, which has resolved the path inside
+   * a configured root and read the dataset's `meta/info.json` on the node.
+   */
+  async createOnStorageNode(dto: CreateDatasetDto & { storagePath: string }): Promise<DatasetResponse> {
+    if (!looksLikeNodeStoragePath(dto.storagePath)) {
+      throw new Error(`createOnStorageNode takes a storage-node path, not ${dto.storagePath}`);
+    }
+    return this.insertDataset(dto);
+  }
+
+  private async insertDataset(dto: CreateDatasetDto): Promise<DatasetResponse> {
     // robotTypeId is required
     if (!dto.robotTypeId) {
       throw new Error('robotTypeId is required');
