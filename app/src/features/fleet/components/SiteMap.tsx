@@ -36,12 +36,11 @@ import {
 } from '@/shared/components/ui';
 import {
   TOP_DOWN_LABEL_SIZE,
-  TOP_DOWN_VIEW_H,
-  TOP_DOWN_VIEW_W,
   TwinTopDown,
   estimateTextWidth,
   labelBoxesCollide,
   layoutZoneLabels,
+  useTopDownView,
   type LabelBox,
 } from '@/features/digitaltwin/components/TwinTopDown';
 import { ZoneLegend, ZONE_TYPE_LABELS } from '@/features/digitaltwin/components/ZoneLegend';
@@ -207,36 +206,6 @@ export function sitePoseOf(robot: Robot): { x: number; y: number; heading?: numb
   return robot.location.sitePose ?? { x: robot.location.x, y: robot.location.y, heading: robot.location.heading };
 }
 
-/** What the map needs to know of the element it is shown in. */
-interface MapView {
-  /** Width / height */
-  aspect: number;
-  /** viewBox px per screen px: the 4:3 viewBox is fitted into the element whole */
-  unitsPerPx: number;
-}
-
-/**
- * The shape and scale of an element, kept current as it resizes; undefined
- * until it is measured, and where there is no ResizeObserver. A callback ref,
- * because the map is not in the first render (the site list loads first).
- */
-function useMapView(): [(el: HTMLElement | null) => void, MapView | undefined] {
-  const [el, setEl] = useState<HTMLElement | null>(null);
-  const [view, setView] = useState<MapView | undefined>(undefined);
-  useEffect(() => {
-    if (!el || typeof ResizeObserver === 'undefined') return;
-    const measure = () => {
-      const { clientWidth: w, clientHeight: h } = el;
-      setView(w > 0 && h > 0 ? { aspect: w / h, unitsPerPx: Math.max(TOP_DOWN_VIEW_W / w, TOP_DOWN_VIEW_H / h) } : undefined);
-    };
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [el]);
-  return [setEl, view];
-}
-
 export interface SiteMapProps {
   /** `compact` is the dashboard's: shorter map, no legend */
   size?: 'full' | 'compact';
@@ -251,7 +220,7 @@ export function SiteMap({ size = 'full', className }: SiteMapProps) {
   const { robots, fetchRobots } = useRobots();
   const triggerZoneEStop = useSafetyStore((s) => s.triggerZoneEStop);
 
-  const [mapRef, mapView] = useMapView();
+  const [mapRef, mapView] = useTopDownView();
   const labelSize = mapLabelSize(MAP_LABEL_PX[size], mapView?.unitsPerPx);
   const [pickedId, setPickedId] = useState<string | null>(readLastSite);
   const [zones, setZones] = useState<TwinZoneDTO[]>([]);
@@ -362,6 +331,7 @@ export function SiteMap({ size = 'full', className }: SiteMapProps) {
             zones={zones}
             fitZones
             viewAspect={mapView?.aspect}
+            unitsPerPx={mapView?.unitsPerPx}
             labelSize={labelSize}
             onZoneClick={(z) => void stopZone(z)}
             zoneLabel={(z) => `Stop zone ${z.name} (${ZONE_TYPE_LABELS[z.type] ?? z.type})`}
@@ -372,7 +342,7 @@ export function SiteMap({ size = 'full', className }: SiteMapProps) {
                 <g data-testid="site-map-planned-robots">
                   {plannedMarkerPositions(groups.planned, t.worldToScreen, {
                     fontSize: labelSize,
-                    obstacles: layoutZoneLabels(zones, t.worldToScreen, labelSize, true).map((l) => l.box),
+                    obstacles: layoutZoneLabels(zones, t.worldToScreen, labelSize, true).map((l) => l.pill),
                   }).map(({ robot, zone, at }) => (
                     <PlannedMarker key={robot.id} robot={robot} zoneName={zone.name} at={at} fontSize={labelSize} />
                   ))}
