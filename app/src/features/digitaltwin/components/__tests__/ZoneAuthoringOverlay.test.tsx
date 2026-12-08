@@ -89,6 +89,27 @@ describe('ZoneAuthoringOverlay — drawing', () => {
     expect(draftPoints[0]!.y).toBeCloseTo(4);
   });
 
+  it('places a corner under the cursor when the panel is wider than the map (letterboxed)', () => {
+    const pad = 140;
+    rectSpy.mockReturnValue({
+      left: 0,
+      top: 0,
+      right: TOP_DOWN_VIEW_W + 2 * pad,
+      bottom: TOP_DOWN_VIEW_H,
+      width: TOP_DOWN_VIEW_W + 2 * pad,
+      height: TOP_DOWN_VIEW_H,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    } as DOMRect);
+    renderEditor();
+    const at = client({ x: 4, y: 4 });
+    fireEvent.click(editor(), { clientX: at.clientX + pad, clientY: at.clientY, detail: 1 });
+    const p = useTwinZoneStore.getState().draftPoints[0]!;
+    expect(p.x).toBeCloseTo(4);
+    expect(p.y).toBeCloseTo(4);
+  });
+
   it('snaps a corner onto the corner of a neighbouring zone, and Alt places it freely', () => {
     renderEditor();
     fireEvent.click(editor(), { ...client({ x: 9.05, y: 6.95 }), detail: 1 });
@@ -118,6 +139,21 @@ describe('ZoneAuthoringOverlay — drawing', () => {
     fireEvent.doubleClick(editor(), client({ x: 11, y: 3 }));
     const { pendingPolygon } = useTwinZoneStore.getState();
     expect(pendingPolygon).toHaveLength(3);
+  });
+
+  it('does not finish a zone that encloses no floor', () => {
+    useTwinZoneStore.setState({ draftPoints: [{ x: 10, y: 1 }, { x: 11, y: 1 }, { x: 12, y: 1 }] });
+    useTwinZoneStore.getState().closeDraft();
+    const { showFormModal, pendingPolygon, draftPoints } = useTwinZoneStore.getState();
+    expect(showFormModal).toBe(false);
+    expect(pendingPolygon).toBeNull();
+    expect(draftPoints).toHaveLength(3);
+  });
+
+  it('ignores a corner placed exactly on the last one', () => {
+    useTwinZoneStore.setState({ draftPoints: [{ x: 10, y: 1 }, { x: 11, y: 1 }] });
+    useTwinZoneStore.getState().addDraftPoint({ x: 11, y: 1 });
+    expect(useTwinZoneStore.getState().draftPoints).toEqual([{ x: 10, y: 1 }, { x: 11, y: 1 }]);
   });
 
   it('leaves Backspace and Enter typed into a field to the field', () => {

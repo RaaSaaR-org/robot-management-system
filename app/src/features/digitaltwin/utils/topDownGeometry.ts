@@ -159,10 +159,13 @@ const LABEL_FONT = '"Inter Variable", Inter, Avenir, Helvetica, Arial, sans-seri
 const MEASURE_PX = 100;
 let measureCtx: OffscreenCanvasRenderingContext2D | null | undefined;
 const measured = new Map<string, number>();
+/** Live labels (cursor position, edge length, area) change on every pointer move; keep the cache bounded. */
+const MEASURED_MAX = 512;
 
 /**
  * How wide `text` is drawn at `fontSize` (any unit) in the body font. Measured
- * once per text and weight on an offscreen canvas where there is one; else
+ * on an offscreen canvas where there is one and cached (bounded) per text and
+ * weight; else
  * (jsdom, an old WebView) estimated at 0.58 em a character.
  */
 export function measureTextWidth(text: string, fontSize: number, weight = 400): number {
@@ -175,6 +178,7 @@ export function measureTextWidth(text: string, fontSize: number, weight = 400): 
   if (w === undefined) {
     measureCtx.font = `${weight} ${MEASURE_PX}px ${LABEL_FONT}`;
     w = measureCtx.measureText(text).width;
+    if (measured.size >= MEASURED_MAX) measured.clear();
     measured.set(key, w);
   }
   return (w / MEASURE_PX) * fontSize;
