@@ -43,6 +43,8 @@ import type { Readable } from 'stream';
 import { DatasetViewError, resolveLocalView } from '../services/lerobot/LocalDatasetView.js';
 import { DatasetStoreError } from '../services/lerobot/DatasetTree.js';
 import { isReadAbandoned } from '../services/lerobot/ReadCache.js';
+import { storageNodeService } from '../services/StorageNodeService.js';
+import { StorageNodeError } from '../storage/nodes/nodeTransport.js';
 import {
   DatasetReadError,
   episodeFramesCache,
@@ -438,6 +440,18 @@ async function rustfsDatasetStore(storagePath: string, versionKey: string): Prom
   );
 }
 
+/**
+ * Object access to a dataset that is not on this disk: on a storage node over
+ * SSH (`dgx://…`, TASK-514), else in RustFS. A node dataset whose node is not
+ * configured is a 409 naming it; an unreachable node a 503.
+ */
+async function remoteDatasetStore(storagePath: string, versionKey: string): Promise<DatasetObjectStore | null> {
+  if (storageNodeService.isNodeStoragePath(storagePath)) {
+    return footerCachingStore(storageNodeService.datasetStore(storagePath), versionKey);
+  }
+  return rustfsDatasetStore(storagePath, versionKey);
+}
+
 /** What the episodes and frames routes need to know about the dataset record. */
 interface BrowsedDataset {
   id: string;
@@ -458,7 +472,7 @@ function remoteEpisodeTable(
 ): Promise<EpisodeTable> {
   const versionKey = datasetVersionKey(dataset);
   return cachedEpisodeTable(versionKey, async () => {
-    const store = await rustfsDatasetStore(dataset.storagePath, versionKey);
+    const store = await remoteDatasetStore(dataset.storagePath, versionKey);
     if (!store) throw new DatasetReadError(503, 'Object storage is unavailable, so episodes cannot be read');
     return readEpisodeTable(store, info, fps, dataset.lerobotVersion);
   });
@@ -469,6 +483,13 @@ function remoteEpisodeTable(
  * its own status and a sentence naming the file; anything else is a 500.
  */
 function sendDatasetReadError(res: Response, datasetId: string, error: unknown, fallback: string): void {
+  if (error instanceof StorageNodeError) {
+    // A dataset on a storage node that cannot be read right now (TASK-514).
+    const retryAfter = error.context?.retryAfterSeconds;
+    if (typeof retryAfter === 'number') res.setHeader('Retry-After', String(retryAfter));
+    res.status(error.statusCode).json({ error: error.message, message: error.message, code: error.code });
+    return;
+  }
   if (error instanceof DatasetReadError) {
     console.error(`[DatasetRoutes] dataset ${datasetId}: ${error.message}${error.detail ? ` (${error.detail})` : ''}`);
     res.status(error.status).json({
@@ -1394,7 +1415,7 @@ datasetRoutes.get('/:id/episodes/:index/frames', async (req: Request, res: Respo
       `${versionKey}#${episodeIndex}`,
       episodeWeight,
       async (stop) => {
-        const store = await rustfsDatasetStore(dataset.storagePath, versionKey);
+        const store = await remoteDatasetStore(dataset.storagePath, versionKey);
         if (!store) throw new DatasetReadError(503, 'Object storage is unavailable, so frames cannot be read');
         // A v3.0 episode's data file is named by the episode table, which is
         // cached. It is fetched BEFORE taking a cold-read slot: the table load
@@ -1541,6 +1562,28 @@ datasetRoutes.get('/:id/episodes/:index/video/:camera', async (req: Request, res
     const candidatePaths = isV2 ? [v2Path, v3Path] : [v3Path, v2Path];
     const videoPath = candidatePaths[0];
 
+    // A dataset on a storage node (TASK-514): the mp4 is streamed from the
+    // node over SSH, one Range window per request, never copied here.
+    if (storageNodeService.isNodeStoragePath(dataset.storagePath)) {
+      const { node, location } = storageNodeService.resolveDataset(dataset.storagePath);
+      const found = await cachedLocation(`${datasetVersionKey(dataset)}#video:${candidatePaths[0]}`, async () => {
+        for (const candidate of candidatePaths) {
+          try {
+            const info = await storageNodeService.stat(node.id, `${location.root}/${location.rel}/${candidate}`);
+            if (info.type === 'file') return { bucket: 'node', key: `${location.rel}/${candidate}`, size: info.size ?? 0 };
+          } catch (error) {
+            if (error instanceof StorageNodeError && error.statusCode === 404) continue;
+            throw error;
+          }
+        }
+        return null;
+      });
+      if (!found) return res.status(404).json({ error: 'Video not found on the storage node' });
+      const at = { ...location, rel: found.key as string };
+      await sendVideo(req, res, found.size ?? 0, (range, signal) => storageNodeService.openFile(node, at, range, signal));
+      return;
+    }
+
     // Stream from RustFS through this server ('training-datasets', then the
     // legacy 'datasets' bucket). Never redirect to a presigned URL: it names the
     // in-cluster endpoint (http://neodem-rustfs:9000), which a browser cannot
@@ -1627,6 +1670,12 @@ datasetRoutes.get('/:id/episodes/:index/video/:camera', async (req: Request, res
       return;
     }
     for (const name of VIDEO_HEADERS) res.removeHeader(name);
+    if (error instanceof StorageNodeError) {
+      const retryAfter = error.context?.retryAfterSeconds;
+      if (typeof retryAfter === 'number') res.setHeader('Retry-After', String(retryAfter));
+      res.status(error.statusCode).json({ error: error.message, code: error.code });
+      return;
+    }
     if (isStoreTimeout(error)) {
       // The store did not answer in time. Say "not now", so a player retries
       // instead of concluding the video does not exist.

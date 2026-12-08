@@ -22,7 +22,7 @@ const ROUTES = [
   '/control-center', '/agent', '/patrol', '/patrol/routes/new', '/tour', '/tour/routes/new',
   '/processes', '/alerts', '/alerts?tab=history', '/alerts?tab=incidents', '/chat',
   // Build
-  '/pipeline', '/data-collection', '/data-collection/new', '/datasets',
+  '/pipeline', '/data-collection', '/data-collection/new', '/datasets', '/datasets/storage',
   '/datasets/demo-g1-edu/episodes', '/research', '/activity', '/training', '/training?tab=evaluation',
   '/training?tab=simulation', '/models', '/experiments', '/experiments/demo-exp-completed',
   '/deployments', '/deployments?tab=skills',

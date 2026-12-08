@@ -49,6 +49,7 @@ import {
   LazyCompliancePage,
   LazyIncidentDetailPage,
   LazyDatasetsPage,
+  LazyStorageNodesPage,
   LazyResearchPage,
   LazyActivityPage,
   LazyExperimentsPage,
@@ -462,6 +463,14 @@ function App() {
             element={
               <ProtectedAppRoute>
                 <LazyDatasetEpisodesPage />
+              </ProtectedAppRoute>
+            }
+          />
+          <Route
+            path="/datasets/storage"
+            element={
+              <ProtectedAppRoute>
+                <LazyStorageNodesPage />
               </ProtectedAppRoute>
             }
           />

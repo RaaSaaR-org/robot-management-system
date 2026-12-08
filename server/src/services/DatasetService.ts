@@ -24,6 +24,7 @@ import { episodeRewardRepository } from '../repositories/EpisodeRewardRepository
 import { modelStorage, BUCKETS } from '../storage/model-storage.js';
 import { getRustFSClient, isRustFSConfigured, isRustFSInitialized } from '../storage/rustfs-client.js';
 import { refuseWhileObjectStorageDown } from '../storage/availability.js';
+import { looksLikeNodeStoragePath } from '../storage/nodes/nodeUri.js';
 import { DatasetStoreError, openDatasetTree } from './lerobot/DatasetTree.js';
 import { EPISODE_STATS_PATH, MODALITY_PATH, aggregateEpisodeStats, parseModality } from './lerobot/datasetMeta.js';
 
@@ -921,6 +922,38 @@ export class DatasetService extends EventEmitter {
   }
 
   /**
+   * Bring a registered dataset's numbers back in line with its `meta/info.json`
+   * (TASK-514). For a dataset on a storage node, whose files can grow after it
+   * was registered — a converter appending episodes — and whose row would
+   * otherwise keep the counts of the day it was first seen.
+   */
+  async refreshRegisteredMetadata(
+    id: string,
+    numbers: {
+      lerobotVersion: string;
+      fps: number;
+      totalFrames: number;
+      totalDuration: number;
+      demonstrationCount: number;
+      infoJson: Record<string, unknown>;
+    },
+  ): Promise<DatasetResponse | null> {
+    const updated = await datasetRepository.update(id, {
+      lerobotVersion: numbers.lerobotVersion,
+      fps: numbers.fps,
+      totalFrames: numbers.totalFrames,
+      totalDuration: numbers.totalDuration,
+      demonstrationCount: numbers.demonstrationCount,
+      infoJson: numbers.infoJson as unknown as UpdateDatasetInput['infoJson'],
+    });
+    if (!updated) return null;
+    const views = await this.loadViewColumns([id]);
+    const response = await this.toResponse(updated, views.get(id));
+    this.emitEvent({ type: 'dataset:updated', datasetId: id, dataset: response, timestamp: new Date().toISOString() });
+    return response;
+  }
+
+  /**
    * Delete a dataset (DB record + storage)
    *
    * ORDER IS THE WHOLE POINT HERE. This method removes the bytes first and the
@@ -988,6 +1021,15 @@ export class DatasetService extends EventEmitter {
         + 'those runs citing data that no longer exists. Delete the training jobs first, or keep '
         + 'the dataset.',
       );
+    }
+
+    // A dataset on a storage node (`dgx://…`, TASK-514) is a registration of
+    // files that live on a GPU box and are trained on there. Deleting the row
+    // forgets the registration; this server never writes to a node, so the
+    // files stay exactly where they are — and none of the RustFS or local-disk
+    // cleanup below applies to a path that is neither.
+    if (looksLikeNodeStoragePath(dataset.storagePath)) {
+      return this.deleteRow(id);
     }
 
     // Delete from storage if RustFS is available.
@@ -1083,6 +1125,11 @@ export class DatasetService extends EventEmitter {
       console.warn(`[DatasetService] Failed to remove the unpacked upload for ${id}:`, error);
     }
 
+    return this.deleteRow(id);
+  }
+
+  /** Remove the row and announce it — the last step of every delete. */
+  private async deleteRow(id: string): Promise<boolean> {
     // Read now: once the row is gone, nothing can say whose it was (TASK-375).
     const tenantId = await datasetRepository.tenantOf(id);
 

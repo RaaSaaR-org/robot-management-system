@@ -1,0 +1,35 @@
+# Storage nodes: GPU boxes whose datasets stay on their own disk and are read
+# over SSH (TASK-514, docs/dgx-dataset-storage.md).
+#
+# Copy to storage-nodes.yaml next to the server (or point STORAGE_NODES_FILE at
+# it) and restart. The server's user must reach each `ssh` alias
+# non-interactively: key in ~/.ssh, host key in ~/.ssh/known_hosts.
+# Nothing is installed on the node; it needs python3 (3.8+) and sshd only.
+nodes:
+  - id: gpu-node-1                 # [a-z0-9-], used in dgx://gpu-node-1/...
+    label: DGX Spark (train)
+    ssh: gpu-node-1                # alias from ~/.ssh/config, or { host, user, port, identityFile }
+    # python: python3              # command or absolute path on the node
+    roots:                         # the only directories the server may read
+      datasets: /home/robot/datasets
+      runs: /home/robot/runs
+    scan:                          # where to look for datasets (default: each root, no auto-register)
+      - path: datasets/lab/lerobot
+        maxDepth: 1
+        autoRegister: true         # register settled LeRobot datasets found here
+        robotType: "Unitree G1 arms + Dex3-1 hands"
+      - path: datasets/lab/raw
+        maxDepth: 1                # raw episode sets (episode_*/ with DONE)
+    # maxControlSessions: 4        # parallel listings/stats per node
+    # maxStreamSessions: 4         # parallel file streams per node (sshd MaxSessions is 10)
+
+  # A second box: one more entry. Its data stays there.
+  # - id: gpu-node-2
+  #   label: GPU node 2
+  #   ssh: { host: 192.0.2.20, user: robot, identityFile: /home/robot/.ssh/id_ed25519 }
+  #   roots:
+  #     datasets: /data/datasets
+  #   scan:
+  #     - path: datasets
+  #       autoRegister: true
+  #       robotType: "Unitree G1 arms + Dex3-1 hands"

@@ -27,6 +27,7 @@ import { isAbsolute, join, posix, relative, resolve, sep } from 'path';
 import type { Readable } from 'stream';
 import { getRustFSClient, isRustFSInitialized } from '../../storage/rustfs-client.js';
 import { BUCKETS } from '../../storage/model-storage.js';
+import { looksLikeNodeStoragePath } from '../../storage/nodes/nodeUri.js';
 
 /** What a dataset tree can answer about one file. */
 export interface TreeEntry {
@@ -65,8 +66,8 @@ function isNotFound(err: unknown): boolean {
  * path and never an object key. The implementations own the difference.
  */
 export interface DatasetTree {
-  /** `local` or `rustfs`, for messages that need to say where they looked. */
-  readonly kind: 'local' | 'rustfs';
+  /** `local`, `rustfs` or `node` (a storage node over SSH), for messages that need to say where they looked. */
+  readonly kind: 'local' | 'rustfs' | 'node';
   /** The root, for logs. An absolute directory, or an object-key prefix. */
   readonly root: string;
   /** The entry, or null when there is nothing at that path. */
@@ -242,11 +243,27 @@ export function isLocalStoragePath(storagePath: string): boolean {
   return (isAbsolute(storagePath) || storagePath.startsWith('/')) && existsSync(storagePath);
 }
 
+/** Opens the tree of a dataset on a storage node; set by StorageNodeService (TASK-514). */
+type NodeTreeFactory = (storagePath: string) => DatasetTree | null;
+let nodeTreeFactory: NodeTreeFactory | null = null;
+
+/**
+ * How a `dgx://…` dataset is opened. Registered by the storage-node service
+ * when it loads, rather than imported here: that service depends on the
+ * dataset service, which depends on this module.
+ */
+export function setNodeTreeFactory(factory: NodeTreeFactory | null): void {
+  nodeTreeFactory = factory;
+}
+
 /**
  * The tree for a dataset's `storagePath`, or null when neither backing store
  * can be reached — which is a different answer from "the dataset is broken".
  */
 export function openDatasetTree(storagePath: string): DatasetTree | null {
+  // A dataset on a storage node (`dgx://node/root/rel`, or the older
+  // `node:/abs/path`) is read over SSH, never guessed to be a RustFS prefix.
+  if (looksLikeNodeStoragePath(storagePath)) return nodeTreeFactory ? nodeTreeFactory(storagePath) : null;
   if (isLocalStoragePath(storagePath)) return new LocalDatasetTree(storagePath);
   if (!isRustFSInitialized()) return null;
   return new RustFsDatasetTree(storagePath);

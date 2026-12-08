@@ -1,7 +1,8 @@
 /**
  * @file dataset-files.routes.ts
  * @description REST endpoints that hand a dataset's stored files back out (TASK-496):
- *              a paginated manifest and each file as raw bytes with Range.
+ *              a paginated manifest and each file as raw bytes with Range —
+ *              from RustFS, local disk, or a storage node over SSH (TASK-514).
  *              The contract is docs/dataset-download.md.
  * @feature datasets
  *
@@ -28,6 +29,7 @@ import {
   statDatasetFile,
 } from '../services/DatasetFilesService.js';
 import { isOperationalError } from '../utils/errors.js';
+import { StorageNodeError } from '../storage/nodes/nodeTransport.js';
 import { sendFailure } from '../utils/routeErrors.js';
 import { answeredFileFailure, parseFileRange, sendStoredFile } from '../utils/fileResponse.js';
 
@@ -39,7 +41,13 @@ export { parseFileRange };
 /** Answer a refusal with its status, sentence and stable `code`; anything unexpected is logged, never echoed. */
 function sendFilesError(res: Response, error: unknown, fallback: string): void {
   if (answeredFileFailure(res, error)) return;
-  if (error instanceof DatasetFilesError || (isOperationalError(error) && error.code === 'STORAGE_UNAVAILABLE')) {
+  // A dataset on a storage node (TASK-514) is refused in the same shape: its
+  // own status and code, and Retry-After while the node is unreachable.
+  if (
+    error instanceof DatasetFilesError
+    || error instanceof StorageNodeError
+    || (isOperationalError(error) && error.code === 'STORAGE_UNAVAILABLE')
+  ) {
     const retryAfter = error.context?.retryAfterSeconds;
     if (typeof retryAfter === 'number') res.setHeader('Retry-After', String(retryAfter));
     res.status(error.statusCode).json({ ...error.context, error: error.message, code: error.code });

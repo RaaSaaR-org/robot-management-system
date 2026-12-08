@@ -1918,6 +1918,46 @@ describe('TASK-359: delete removes the import prefix', () => {
   });
 });
 
+describe('TASK-514: a dataset on a storage node', () => {
+  it.each([
+    'dgx://gpu-node-1/datasets/lab/lerobot/pick_place_sim_v3',
+    'gpu-node-1:/home/robot/datasets/lab/lerobot/pick_place_sim_v1',
+  ])('deleting %s removes the registration only, never a file', async (storagePath) => {
+    vi.mocked(isRustFSInitialized).mockReturnValue(true);
+    vi.mocked(datasetRepository.findById).mockResolvedValue(makeDataset({ storagePath }));
+    vi.mocked(datasetRepository.delete).mockResolvedValue(true as never);
+    const events: { type: string }[] = [];
+    const unsub = datasetService.onDatasetEvent((e) => events.push(e as { type: string }));
+
+    expect(await datasetService.delete('ds1')).toBe(true);
+    expect(deleteDatasetPrefix).not.toHaveBeenCalled();
+    expect(deleteDatasetFromStorage).not.toHaveBeenCalled();
+    expect(datasetRepository.delete).toHaveBeenCalledWith('ds1');
+    expect(events.some((e) => e.type === 'dataset:deleted')).toBe(true);
+    unsub();
+  });
+
+  it('is not held up by object storage being down', async () => {
+    vi.mocked(isRustFSInitialized).mockReturnValue(false);
+    vi.mocked(isRustFSConfigured).mockReturnValue(true);
+    vi.mocked(datasetRepository.findById).mockResolvedValue(makeDataset({ storagePath: 'dgx://gpu-node-1/datasets/x' }));
+    vi.mocked(datasetRepository.delete).mockResolvedValue(true as never);
+    expect(await datasetService.delete('ds1')).toBe(true);
+  });
+
+  it('refreshes a registered row from info.json and announces it', async () => {
+    vi.mocked(datasetRepository.update).mockResolvedValue(makeDataset({ totalFrames: 60 }) as never);
+    const events: { type: string }[] = [];
+    const unsub = datasetService.onDatasetEvent((e) => events.push(e as { type: string }));
+    await datasetService.refreshRegisteredMetadata('ds1', {
+      lerobotVersion: 'v3.0', fps: 30, totalFrames: 60, totalDuration: 2, demonstrationCount: 2, infoJson: { fps: 30 },
+    });
+    expect(datasetRepository.update).toHaveBeenCalledWith('ds1', expect.objectContaining({ totalFrames: 60, demonstrationCount: 2, infoJson: { fps: 30 } }));
+    expect(events.some((e) => e.type === 'dataset:updated')).toBe(true);
+    unsub();
+  });
+});
+
 describe('TASK-359: work a previous process left half-done', () => {
   it('fails orphaned imports with the reason, skipping the ones this process runs', async () => {
     findDerivedViews.mockResolvedValueOnce([

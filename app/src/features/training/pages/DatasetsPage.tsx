@@ -12,6 +12,7 @@ import {
   Copy,
   Database,
   GitFork,
+  HardDrive,
   Layers,
   Play,
   Plus,
@@ -26,6 +27,7 @@ import { DemoFeaturePlaceholder } from '@/components/demo/DemoFeaturePlaceholder
 import {
   Button,
   DropdownMenu,
+  LinkButton,
   NextStepBanner,
   PageHeader,
   Select,
@@ -266,7 +268,14 @@ function DatasetsHub() {
         eyebrow="Build"
         title="Datasets"
         description="LeRobot datasets you collected, imported or generated — the input to training."
-        actions={newMenu}
+        actions={(
+          <>
+            <LinkButton to="/datasets/storage" variant="secondary" leftIcon={<HardDrive className="h-4 w-4" />}>
+              Storage nodes
+            </LinkButton>
+            {newMenu}
+          </>
+        )}
       />
 
       <DatasetList

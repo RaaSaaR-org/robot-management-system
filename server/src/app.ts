@@ -56,6 +56,7 @@ import { approvalRoutes } from './routes/approval.routes.js';
 import { complianceTrackerRoutes } from './routes/compliance-tracker.routes.js';
 import { trainingRoutes, trainingWorkerRoutes } from './routes/training.routes.js';
 import { storageRoutes } from './routes/storage.routes.js';
+import { storageNodeRoutes } from './routes/storage-nodes.routes.js';
 import { getRustFSStatus, probeRustFS } from './storage/index.js';
 import { datasetRoutes } from './routes/datasets.routes.js';
 import { datasetUploadRoutes, isDatasetUploadPart } from './routes/dataset-uploads.routes.js';
@@ -379,6 +380,9 @@ export function createApp(): Express {
 
   // Storage routes (protected) - RustFS object storage
   app.use('/api/storage', ...protect, storageRoutes);
+
+  // Storage nodes (TASK-514) — datasets that stay on GPU boxes, read over SSH
+  app.use('/api/storage-nodes', ...protect, storageNodeRoutes);
 
   // Dataset routes (protected) - VLA training dataset management
   //

@@ -287,6 +287,33 @@ Publishing reads the dataset's directory on this server's disk and uses the
 server's own Hub token; refusals (`DATASET_DEGRADED`, `HF_TOKEN_MISSING`,
 `NAMESPACE_FORBIDDEN`, `DATASET_PATH_NOT_ALLOWED`, `REPO_IS_PUBLIC`, …) are listed in `docs/huggingface-publish.md`.
 
+### Storage nodes (`/api/storage-nodes`, TASK-514)
+
+Datasets that stay on a GPU box (DGX) and are read over SSH when opened.
+Contract, configuration and security: `docs/dgx-dataset-storage.md`. With
+multi-tenancy on, every route needs `super-admin`.
+
+| Method | Path | Description |
+|---|---|---|
+| GET | `/` | `{nodes, configErrors}` — each node with `link` (online/unreachable/unknown) and `probe` (free/total bytes per root); `?refresh=1` probes now |
+| GET | `/:node` | One node |
+| GET | `/:node/datasets` | Last scan (5 min cache; `?refresh=1`): LeRobot datasets and raw episode sets with size, `settled`, and `registered{datasetId, name, stale}` |
+| POST | `/:node/scan` | Scan now |
+| GET | `/:node/browse?path=<root>/<rel>&after=&limit=` | One directory page, byte-sorted, `nextCursor` |
+| GET | `/:node/stat?path=` | One entry |
+| GET, HEAD | `/:node/content?path=[&download=1]` | The file's bytes streamed from the node; `Range` → 206/416 |
+| GET | `/:node/checksum?path=` | `{sha256, size}` computed on the node |
+| POST | `/:node/register` | `{path\|uri, name?, description?, robotTypeId?, skillId?}` → 201 new Dataset row from `meta/info.json`, 200 when one already points there (numbers refreshed); 422 `NOT_A_LEROBOT_DATASET` / `ROBOT_TYPE_REQUIRED` |
+| POST | `/auto-register` | One auto-register pass now |
+| GET | `/resolve?uri=dgx://node/root/rel` | Stat of a node path (also the legacy `node:/abs/path`) |
+
+Errors carry `code`: `STORAGE_NODE_UNAVAILABLE` (503, `Retry-After`),
+`STORAGE_NODE_TIMEOUT` (504), `STORAGE_NODE_BUSY` (503),
+`STORAGE_NODE_MISCONFIGURED` (502), `STORAGE_NODE_NOT_FOUND` / `NOT_FOUND` /
+`UNKNOWN_ROOT` (404), `INVALID_PATH` (400). A dataset row whose node is not
+configured here answers 409 `STORAGE_NODE_NOT_CONFIGURED` on its episode and
+file routes.
+
 ### Deployments (`/api/deployments`)
 
 | Method | Path | Description |

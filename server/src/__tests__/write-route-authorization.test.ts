@@ -78,7 +78,9 @@ const app = createApp();
 // TASK-498 adds four on the guarded /api/models mount, the direct model upload:
 // POST /uploads, PUT /uploads/:id/files/:fileId/parts/:partNumber, and POST
 // /uploads/:id/finish and /cancel.
-const EXPECTED_WRITE_ROUTES = 397;
+// TASK-514 adds three on the guarded /api/storage-nodes mount (storage nodes):
+// POST /auto-register, /:nodeId/scan and /:nodeId/register.
+const EXPECTED_WRITE_ROUTES = 400;
 
 /** Writes on `UNGUARDED_WRITE_MOUNTS`: 13 on /api/auth, 12 on the two worker mounts. */
 const EXPECTED_UNGUARDED_WRITES = 25;
