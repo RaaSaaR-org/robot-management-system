@@ -6,4 +6,5 @@
 
 export { DatasetsPage } from './DatasetsPage';
 export { DatasetEpisodesPage } from './DatasetEpisodesPage';
+export { StorageNodesPage } from './StorageNodesPage';
 export { TrainingPage } from './TrainingPage';

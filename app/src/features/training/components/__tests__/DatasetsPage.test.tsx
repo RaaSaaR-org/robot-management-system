@@ -13,6 +13,9 @@ import { MemoryRouter } from 'react-router-dom';
 import { DatasetsPage } from '../../pages/DatasetsPage';
 import { FeedbackProvider } from '@/shared/components/ui';
 import { useTrainingStore } from '../../store';
+import { useFeaturesStore, type FeatureFlags } from '@/shared/hooks/useFeatures';
+import { useAuthStore } from '@/features/auth/store/authStore';
+import type { User } from '@/features/auth/types';
 import type { Dataset } from '../../types';
 
 // `vi.mock` factories are hoisted above every `const` in the file, so the spies
@@ -277,5 +280,37 @@ describe('the row menu', () => {
     expect(trainingApiMock.deleteDataset).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Delete dataset' }));
     await waitFor(() => expect(trainingApiMock.deleteDataset).toHaveBeenCalledWith('ds-apple'));
+  });
+});
+
+describe('the storage nodes link', () => {
+  const BASE_FLAGS: FeatureFlags = {
+    multiTenancyEnabled: false,
+    selfRegistrationEnabled: false,
+    signInRequired: true,
+    natsEnabled: false,
+    rustfsEnabled: false,
+    storageNodesConfigured: false,
+  };
+
+  function given(flags: Partial<FeatureFlags>, role: User['role']) {
+    useFeaturesStore.setState({ flags: { ...BASE_FLAGS, ...flags }, loaded: true, loading: false, error: null });
+    useAuthStore.setState({ user: { id: 'u1', email: 'u@lab', name: 'U', role } as User });
+  }
+
+  async function linkShown(): Promise<boolean> {
+    page();
+    await screen.findByRole('button', { name: /New dataset/ });
+    return screen.queryByRole('link', { name: /Storage nodes/ }) !== null;
+  }
+
+  it.each([
+    [{ storageNodesConfigured: false }, 'super-admin', false],
+    [{ storageNodesConfigured: true }, 'member', true],
+    [{ storageNodesConfigured: true, multiTenancyEnabled: true }, 'member', false],
+    [{ storageNodesConfigured: true, multiTenancyEnabled: true }, 'super-admin', true],
+  ] as const)('with %o for a %s: shown = %s', async (flags, role, shown) => {
+    given(flags, role);
+    expect(await linkShown()).toBe(shown);
   });
 });

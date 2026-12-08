@@ -12,6 +12,7 @@ import {
   Copy,
   Database,
   GitFork,
+  HardDrive,
   Layers,
   Play,
   Plus,
@@ -26,6 +27,7 @@ import { DemoFeaturePlaceholder } from '@/components/demo/DemoFeaturePlaceholder
 import {
   Button,
   DropdownMenu,
+  LinkButton,
   NextStepBanner,
   PageHeader,
   Select,
@@ -34,6 +36,8 @@ import {
   type RowActionItem,
 } from '@/shared/components/ui';
 import { getErrorMessage } from '@/shared/utils';
+import { useFeatures } from '@/shared/hooks/useFeatures';
+import { useAuthStore, selectUserRole } from '@/features/auth/store/authStore';
 import { DatasetList } from '../components/DatasetList';
 import { DatasetUploadModal } from '../components/DatasetUploadModal';
 import { HFDatasetBrowserModal } from '../components/HFDatasetBrowserModal';
@@ -86,8 +90,20 @@ export function DatasetsPage() {
   return <DatasetsHub />;
 }
 
+/**
+ * Whether to offer the storage-nodes page (TASK-514): only when the server has
+ * a node, and — with multi-tenancy on, where the server lets nobody else in —
+ * only to a super-admin.
+ */
+function useStorageNodesOffered(): boolean {
+  const { storageNodesConfigured, multiTenancyEnabled } = useFeatures();
+  const role = useAuthStore(selectUserRole);
+  return storageNodesConfigured && (!multiTenancyEnabled || role === 'super-admin');
+}
+
 function DatasetsHub() {
   const navigate = useNavigate();
+  const storageNodesOffered = useStorageNodesOffered();
   const [modal, setModal] = useState<OpenModal>(null);
   const [pushDataset, setPushDataset] = useState<Dataset | null>(null);
   const [duplicateSource, setDuplicateSource] = useState<Dataset | null>(null);
@@ -266,7 +282,16 @@ function DatasetsHub() {
         eyebrow="Build"
         title="Datasets"
         description="LeRobot datasets you collected, imported or generated — the input to training."
-        actions={newMenu}
+        actions={(
+          <>
+            {storageNodesOffered && (
+              <LinkButton to="/datasets/storage" variant="secondary" leftIcon={<HardDrive className="h-4 w-4" />}>
+                Storage nodes
+              </LinkButton>
+            )}
+            {newMenu}
+          </>
+        )}
       />
 
       <DatasetList

@@ -1,3 +1,6 @@
 
 # Local-fallback object storage (sensor scans + digital-twin artifacts)
 data/
+
+# Storage node list of this deployment (TASK-514); the example is storage-nodes.example.yaml
+storage-nodes.yaml

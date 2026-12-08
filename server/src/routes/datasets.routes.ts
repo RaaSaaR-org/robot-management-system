@@ -43,6 +43,9 @@ import type { Readable } from 'stream';
 import { DatasetViewError, resolveLocalView } from '../services/lerobot/LocalDatasetView.js';
 import { DatasetStoreError } from '../services/lerobot/DatasetTree.js';
 import { isReadAbandoned } from '../services/lerobot/ReadCache.js';
+import { storageNodeService } from '../services/StorageNodeService.js';
+import { StorageNodeError } from '../storage/nodes/nodeTransport.js';
+import { assertMayReadDatasetFiles, type NodeReader } from '../storage/nodes/nodeAccess.js';
 import {
   DatasetReadError,
   episodeFramesCache,
@@ -193,6 +196,10 @@ const VIDEO_HEADERS = ['Content-Type', 'Accept-Ranges', 'Content-Range', 'Conten
  * request on every episode switch — and never for a HEAD, which is answered
  * from `size` alone.
  *
+ * With `maxWindow`, no answer carries more than that many bytes: a longer
+ * range (a player's open `bytes=0-`, or no Range on a larger object) is cut
+ * to a 206 of its first `maxWindow` bytes, and the player asks for the rest.
+ *
  * Status and headers are set once the stream is in hand, so a failed open is
  * answered by the route's own error body, not under a `Content-Range`.
  */
@@ -201,13 +208,19 @@ async function sendVideo(
   res: Response,
   size: number,
   open: (range: { start: number; end: number } | undefined, signal: AbortSignal) => Readable | Promise<Readable>,
+  options: { maxWindow?: number } = {},
 ): Promise<void> {
   const header = req.headers.range;
-  const range = header ? parseByteRange(header, size) : undefined;
+  let range = header ? parseByteRange(header, size) : undefined;
   if (range === 'unsatisfiable') {
     res.status(416).setHeader('Content-Range', `bytes */${size}`);
     res.end();
     return;
+  }
+  const maxWindow = options.maxWindow;
+  if (maxWindow && maxWindow > 0 && (range ? range.end - range.start + 1 > maxWindow : size > maxWindow)) {
+    const start = range?.start ?? 0;
+    range = { start, end: start + maxWindow - 1 };
   }
   const head = (): void => {
     res.setHeader('Content-Type', 'video/mp4');
@@ -438,6 +451,36 @@ async function rustfsDatasetStore(storagePath: string, versionKey: string): Prom
   );
 }
 
+/**
+ * Object access to a dataset that is not on this disk: on a storage node over
+ * SSH (`dgx://…`, TASK-514), else in RustFS. A node dataset whose node is not
+ * configured is a 409 naming it; an unreachable node a 503; a `reader` who may
+ * not read storage nodes a 403 (`storage/nodes/nodeAccess.ts`).
+ */
+async function remoteDatasetStore(storagePath: string, versionKey: string, reader: NodeReader | undefined): Promise<DatasetObjectStore | null> {
+  if (storageNodeService.isNodeStoragePath(storagePath)) {
+    assertMayReadDatasetFiles(reader, storagePath);
+    return footerCachingStore(storageNodeService.datasetStore(storagePath), versionKey);
+  }
+  return rustfsDatasetStore(storagePath, versionKey);
+}
+
+/** Who is asking, for {@link assertMayReadDatasetFiles}. */
+function readerOf(req: Request): NodeReader | undefined {
+  return (req as AuthenticatedRequest).user;
+}
+
+/**
+ * Bytes a node video answer sends at most (TASK-514). A player asks with an
+ * open `bytes=0-`; answering that to the end would hold one of the node's few
+ * SSH sessions for the whole file. It gets this much, as a 206, and asks for
+ * the next window when it needs it.
+ */
+export const NODE_VIDEO_WINDOW_BYTES = 8 * 1024 * 1024;
+/** A node video window that moves no bytes for this long, or runs this long, gives its session back. */
+const NODE_VIDEO_IDLE_MS = 15_000;
+const NODE_VIDEO_TIMEOUT_MS = 120_000;
+
 /** What the episodes and frames routes need to know about the dataset record. */
 interface BrowsedDataset {
   id: string;
@@ -455,10 +498,11 @@ function remoteEpisodeTable(
   dataset: BrowsedDataset,
   info: Parameters<typeof readEpisodeTable>[1],
   fps: number,
+  reader: NodeReader | undefined,
 ): Promise<EpisodeTable> {
   const versionKey = datasetVersionKey(dataset);
   return cachedEpisodeTable(versionKey, async () => {
-    const store = await rustfsDatasetStore(dataset.storagePath, versionKey);
+    const store = await remoteDatasetStore(dataset.storagePath, versionKey, reader);
     if (!store) throw new DatasetReadError(503, 'Object storage is unavailable, so episodes cannot be read');
     return readEpisodeTable(store, info, fps, dataset.lerobotVersion);
   });
@@ -469,6 +513,13 @@ function remoteEpisodeTable(
  * its own status and a sentence naming the file; anything else is a 500.
  */
 function sendDatasetReadError(res: Response, datasetId: string, error: unknown, fallback: string): void {
+  if (error instanceof StorageNodeError) {
+    // A dataset on a storage node that cannot be read right now (TASK-514).
+    const retryAfter = error.context?.retryAfterSeconds;
+    if (typeof retryAfter === 'number') res.setHeader('Retry-After', String(retryAfter));
+    res.status(error.statusCode).json({ error: error.message, message: error.message, code: error.code });
+    return;
+  }
   if (error instanceof DatasetReadError) {
     console.error(`[DatasetRoutes] dataset ${datasetId}: ${error.message}${error.detail ? ` (${error.detail})` : ''}`);
     res.status(error.status).json({
@@ -1290,6 +1341,8 @@ datasetRoutes.get('/:id/episodes', async (req: Request, res: Response) => {
     if (!dataset) {
       return res.status(404).json({ error: 'Dataset not found' });
     }
+    // Before any cache: a table another reader loaded is still the node's files.
+    assertMayReadDatasetFiles(readerOf(req), dataset.storagePath);
 
     const info = typeof dataset.infoJson === 'string'
       ? JSON.parse(dataset.infoJson as string)
@@ -1321,7 +1374,7 @@ datasetRoutes.get('/:id/episodes', async (req: Request, res: Response) => {
     // episodes when that fails (TASK-354).
     // The table is cached per stored state of the dataset; the flags are
     // read fresh above and laid over a copy of each row.
-    const episodes = episodesOf(await remoteEpisodeTable(dataset, info, fps));
+    const episodes = episodesOf(await remoteEpisodeTable(dataset, info, fps, readerOf(req)));
     res.json({ episodes: episodes.map((e) => ({ ...e, flagged: flags.has(e.index) })) });
   } catch (error) {
     sendDatasetReadError(res, req.params.id, error, 'Failed to get episodes');
@@ -1345,6 +1398,7 @@ datasetRoutes.get('/:id/episodes/:index/frames', async (req: Request, res: Respo
     if (!dataset) {
       return res.status(404).json({ error: 'Dataset not found' });
     }
+    assertMayReadDatasetFiles(readerOf(req), dataset.storagePath);
 
     const query = req.query as Record<string, string | undefined>;
     // Clamp: a non-numeric ?offset/?limit must not become NaN (slice(NaN, NaN)
@@ -1394,14 +1448,14 @@ datasetRoutes.get('/:id/episodes/:index/frames', async (req: Request, res: Respo
       `${versionKey}#${episodeIndex}`,
       episodeWeight,
       async (stop) => {
-        const store = await rustfsDatasetStore(dataset.storagePath, versionKey);
+        const store = await remoteDatasetStore(dataset.storagePath, versionKey, readerOf(req));
         if (!store) throw new DatasetReadError(503, 'Object storage is unavailable, so frames cannot be read');
         // A v3.0 episode's data file is named by the episode table, which is
         // cached. It is fetched BEFORE taking a cold-read slot: the table load
         // takes a slot of its own, and waiting for it while holding one would
         // let six first-time frame requests starve the read they all wait on.
         const table =
-          layoutOf(info, dataset.lerobotVersion) === 'v3' ? await remoteEpisodeTable(dataset, info, fps) : null;
+          layoutOf(info, dataset.lerobotVersion) === 'v3' ? await remoteEpisodeTable(dataset, info, fps, readerOf(req)) : null;
         return coldReadGate(
           () =>
             readRemoteEpisodeFrames(
@@ -1541,6 +1595,40 @@ datasetRoutes.get('/:id/episodes/:index/video/:camera', async (req: Request, res
     const candidatePaths = isV2 ? [v2Path, v3Path] : [v3Path, v2Path];
     const videoPath = candidatePaths[0];
 
+    // A dataset on a storage node (TASK-514): the mp4 is streamed from the
+    // node over SSH, one Range window of at most NODE_VIDEO_WINDOW_BYTES per
+    // request, never copied here.
+    if (storageNodeService.isNodeStoragePath(dataset.storagePath)) {
+      assertMayReadDatasetFiles(readerOf(req), dataset.storagePath);
+      const { node, location } = storageNodeService.resolveDataset(dataset.storagePath);
+      const found = await cachedLocation(`${datasetVersionKey(dataset)}#video:${candidatePaths[0]}`, async () => {
+        for (const candidate of candidatePaths) {
+          try {
+            const info = await storageNodeService.stat(node.id, `${location.root}/${location.rel}/${candidate}`);
+            if (info.type === 'file') return { bucket: 'node', key: `${location.rel}/${candidate}`, size: info.size ?? 0 };
+          } catch (error) {
+            if (error instanceof StorageNodeError && error.statusCode === 404) continue;
+            throw error;
+          }
+        }
+        return null;
+      });
+      if (!found) return res.status(404).json({ error: 'Video not found on the storage node' });
+      const at = { ...location, rel: found.key as string };
+      const size = found.size ?? 0;
+      await sendVideo(
+        req,
+        res,
+        size,
+        (range, signal) => storageNodeService.openFile(node, at, range ?? { start: 0, end: size - 1 }, signal, {
+          idleTimeoutMs: NODE_VIDEO_IDLE_MS,
+          timeoutMs: NODE_VIDEO_TIMEOUT_MS,
+        }),
+        { maxWindow: NODE_VIDEO_WINDOW_BYTES },
+      );
+      return;
+    }
+
     // Stream from RustFS through this server ('training-datasets', then the
     // legacy 'datasets' bucket). Never redirect to a presigned URL: it names the
     // in-cluster endpoint (http://neodem-rustfs:9000), which a browser cannot
@@ -1627,6 +1715,12 @@ datasetRoutes.get('/:id/episodes/:index/video/:camera', async (req: Request, res
       return;
     }
     for (const name of VIDEO_HEADERS) res.removeHeader(name);
+    if (error instanceof StorageNodeError) {
+      const retryAfter = error.context?.retryAfterSeconds;
+      if (typeof retryAfter === 'number') res.setHeader('Retry-After', String(retryAfter));
+      res.status(error.statusCode).json({ error: error.message, code: error.code });
+      return;
+    }
     if (isStoreTimeout(error)) {
       // The store did not answer in time. Say "not now", so a player retries
       // instead of concluding the video does not exist.

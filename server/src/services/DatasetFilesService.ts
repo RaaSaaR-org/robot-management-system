@@ -29,6 +29,9 @@ import { isLocalStoragePath } from './lerobot/DatasetTree.js';
 import { unsafePathReason } from './datasetUpload/uploadManifest.js';
 import { confineToRoots, defaultDatasetRoots } from './HuggingFacePublishService.js';
 import { datasetUploadRepository } from '../repositories/DatasetUploadRepository.js';
+import { looksLikeNodeStoragePath, type NodeLocation } from '../storage/nodes/nodeUri.js';
+import type { StorageNodeConfig } from '../storage/nodes/nodeConfig.js';
+import { assertMayReadStorageNodes, type NodeReader } from '../storage/nodes/nodeAccess.js';
 
 /** A refusal of a files request: status, stable `code`, a sentence a person can act on. */
 export class DatasetFilesError extends AppError {
@@ -48,7 +51,15 @@ export interface FilesDataset {
 /** Where a dataset's files are. */
 export type DatasetFilesLocation =
   | { storage: 'local'; root: string }
-  | { storage: 'rustfs'; bucket: string; base: string };
+  | { storage: 'rustfs'; bucket: string; base: string }
+  /** On a storage node (TASK-514): read over SSH, never copied here. */
+  | { storage: 'node'; node: StorageNodeConfig; location: NodeLocation };
+
+/** The storage-node service, loaded on first use: it depends on the dataset service, which this module must not. */
+async function storageNodes() {
+  const { storageNodeService } = await import('./StorageNodeService.js');
+  return storageNodeService;
+}
 
 export interface DatasetFileEntry {
   /** Relative to the dataset root, forward slashes. */
@@ -103,8 +114,10 @@ async function rustfs() {
 
 /**
  * Where `dataset`'s files are, or a refusal saying why they cannot be handed out.
+ * `reader` is who asks: a dataset on a storage node is read only by those who
+ * may read the node (`storage/nodes/nodeAccess.ts`).
  */
-export async function locateDatasetFiles(dataset: FilesDataset): Promise<DatasetFilesLocation> {
+export async function locateDatasetFiles(dataset: FilesDataset, reader: NodeReader | null | undefined): Promise<DatasetFilesLocation> {
   if (dataset.kind === 'view') {
     throw new DatasetFilesError('DATASET_IS_VIEW', 'This dataset is a view with no files of its own', 409);
   }
@@ -119,6 +132,12 @@ export async function locateDatasetFiles(dataset: FilesDataset): Promise<Dataset
   const stored = (dataset.storagePath ?? '').trim();
   if (!stored || /^\/*$/.test(stored)) {
     throw new DatasetFilesError('NO_STORED_FILES', 'This dataset has no stored files', 409);
+  }
+
+  if (looksLikeNodeStoragePath(stored)) {
+    assertMayReadStorageNodes(reader);
+    const { node, location } = (await storageNodes()).resolveDataset(stored);
+    return { storage: 'node', node, location };
   }
 
   if (isLocalStoragePath(stored)) {
@@ -175,6 +194,12 @@ async function walkLocal(root: string): Promise<DatasetFileEntry[]> {
   return out.sort((a, b) => byKeyOrder(a.path, b.path));
 }
 
+/** Every regular file of a node dataset, relative, in key order (the node's helper lists them). */
+async function walkNode(location: Extract<DatasetFilesLocation, { storage: 'node' }>): Promise<DatasetFileEntry[]> {
+  const { files } = await (await storageNodes()).walk(location.node, location.location);
+  return files.map((f) => ({ path: f.path, size: f.size })).sort((a, b) => byKeyOrder(a.path, b.path));
+}
+
 /** The whole-file SHA-256s a direct upload declared (and the server verified at finish), by path. */
 async function declaredChecksums(datasetId: string): Promise<Map<string, string>> {
   const out = new Map<string, string>();
@@ -202,8 +227,8 @@ export async function listDatasetFiles(
   let files: DatasetFileEntry[];
   let more: boolean;
 
-  if (location.storage === 'local') {
-    const all = await walkLocal(location.root);
+  if (location.storage === 'local' || location.storage === 'node') {
+    const all = location.storage === 'local' ? await walkLocal(location.root) : await walkNode(location);
     const rest = after ? all.filter((file) => byKeyOrder(file.path, after) > 0) : all;
     files = rest.slice(0, limit);
     more = rest.length > limit;
@@ -275,6 +300,22 @@ export interface DatasetFileHandle {
  * have passed {@link checkFilePath}.
  */
 export async function statDatasetFile(location: DatasetFilesLocation, path: string): Promise<DatasetFileHandle> {
+  if (location.storage === 'node') {
+    const service = await storageNodes();
+    const { node } = location;
+    const at: NodeLocation = { ...location.location, rel: location.location.rel ? `${location.location.rel}/${path}` : path };
+    let info;
+    try {
+      info = await service.stat(node.id, `${at.root}/${at.rel}`);
+    } catch (error) {
+      if ((error as { statusCode?: number }).statusCode === 404) throw notFound(path);
+      throw error;
+    }
+    if (info.type !== 'file') throw notFound(path);
+    const size = info.size ?? 0;
+    // Never more than the size announced: a whole file is the window up to it.
+    return { size, open: (range, signal) => service.openFile(node, at, range ?? { start: 0, end: size - 1 }, signal) };
+  }
   if (location.storage === 'local') {
     const { file, size } = await localFile(location.root, path);
     return { size, open: (range) => createReadStream(file, range ?? {}) };

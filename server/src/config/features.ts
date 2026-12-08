@@ -79,6 +79,22 @@ export function signInRequired(): boolean {
   return process.env.AUTH_DISABLED !== 'true';
 }
 
+/** How many storage nodes this server has (TASK-514); set by `StorageNodeService.configure`. */
+let storageNodeCount = 0;
+
+export function setStorageNodeCount(count: number): void {
+  storageNodeCount = count;
+}
+
+/**
+ * At least one storage node (a GPU box whose datasets stay on its disk) is
+ * configured, so the app offers its page. Who may open it is the app's call:
+ * with multi-tenancy on, a super-admin only, as on the server.
+ */
+export function storageNodesConfigured(): boolean {
+  return storageNodeCount > 0;
+}
+
 /**
  * Snapshot of every feature flag — exposed via /api/config/features so
  * the frontend can decide which UI to render before login.
@@ -91,5 +107,6 @@ export function getFeatureFlags(): Record<string, boolean> {
     signInRequired: signInRequired(),
     natsEnabled: process.env.NATS_URL !== undefined,
     rustfsEnabled: process.env.RUSTFS_ENDPOINT !== undefined,
+    storageNodesConfigured: storageNodesConfigured(),
   };
 }

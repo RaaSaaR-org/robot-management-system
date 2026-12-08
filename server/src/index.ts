@@ -53,6 +53,7 @@ import { MULTI_TENANCY_ENABLED } from './config/features.js';
 import { bootstrapSuperAdmin } from './database/bootstrapSuperAdmin.js';
 import { assertComplianceKeyUsable } from './security/encryption.js';
 import { huggingFaceImportService } from './services/HuggingFaceImportService.js';
+import { storageNodeService } from './services/StorageNodeService.js';
 
 const PORT = process.env.PORT || 3001;
 
@@ -238,6 +239,11 @@ async function main() {
     }
   }
 
+  // Storage nodes (TASK-514): GPU boxes whose datasets stay on their own disk,
+  // read over SSH. Declared in STORAGE_NODES_FILE / STORAGE_NODES; none is fine.
+  storageNodeService.configure();
+  storageNodeService.start(); // periodic scan + auto-register (STORAGE_NODE_SCAN_INTERVAL_MIN)
+
   await recoverInterruptedDatasetWork();
   // Uploads nobody has sent to for DATASET_UPLOAD_IDLE_MINUTES are removed (TASK-480).
   datasetUploadService.startReaper();
@@ -277,6 +283,7 @@ async function main() {
     multipartUploadSweep.stop();
     datasetUploadService.stopReaper();
     modelUploadService.stopReaper();
+    storageNodeService.stop();
     digitalTwinService.stopReaper();
     trainingJobService.stopAllWatchers();
     await syntheticDataWorker.stop();

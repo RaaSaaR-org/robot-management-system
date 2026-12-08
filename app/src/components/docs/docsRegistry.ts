@@ -36,7 +36,7 @@ export function slugFromKey(key: string): string {
 
 /** Convert a kebab-case filename to a readable title (uses last segment of path) */
 export function titleFromSlug(slug: string): string {
-  const acronyms = new Set(['vla', 'prd', 'ai', 'gdpr', 'nats', 'a2a', 'api', 'vr', 'ota', 'g1']);
+  const acronyms = new Set(['vla', 'prd', 'ai', 'gdpr', 'nats', 'a2a', 'api', 'vr', 'ota', 'g1', 'dgx']);
   const parts = slug.split('/');
   const filename = parts[parts.length - 1];
 
@@ -81,6 +81,7 @@ const CATEGORY_MAP: Record<string, string> = {
   'dataset-upload': 'Training',
   'dataset-download': 'Training',
   'model-upload': 'Training',
+  'dgx-dataset-storage': 'Training',
   'research-publications': 'Research',
   'deployment': 'Operations',
   'dev-workflow': 'Operations',

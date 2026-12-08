@@ -333,6 +333,7 @@ Photos: `PatrolPhotoStore` — S3 bucket `patrol-photos` when RustFS is configur
 ### ML & Training Pipeline
 
 - `/api/datasets` — Dataset management. Direct upload (TASK-480, contract in `../docs/dataset-upload.md`): `POST /uploads`, `GET /:id/upload`, `PUT /:id/upload/files/:fileId/parts/:partNumber` (raw body, streamed to RustFS or `DATASET_UPLOAD_DIR`), `POST /:id/upload/finish`, `POST /:id/upload/cancel` — `routes/dataset-uploads.routes.ts`, `services/datasetUpload/`. Stored files back out (TASK-496, contract in `../docs/dataset-download.md`): `GET /:id/files` (paginated manifest) and `GET /:id/files/content?path=` (raw bytes, Range, piped through `sendStream`) — `routes/dataset-files.routes.ts`, `services/DatasetFilesService.ts`
+- `/api/storage-nodes` — Storage nodes (TASK-514, `../docs/dgx-dataset-storage.md`): datasets that stay on GPU boxes and are read over `ssh <host> python3 -` with a stdlib helper piped in (no daemon, no port on the node). `GET /`, `GET /:node`, `GET /:node/datasets`, `POST /:node/scan`, `GET /:node/browse|stat|checksum?path=`, `GET|HEAD /:node/content?path=` (Range), `POST /:node/register`, `POST /auto-register`, `GET /resolve?uri=`. Node list from operator config only (`STORAGE_NODES_FILE`). A Dataset row on a node has `storagePath dgx://<node>/<root>/<rel>` and is created by register only (`DatasetService.create` refuses node paths); the episode viewer, `/api/datasets/:id/files` and delete (row only, never files) handle it. With multi-tenancy on, reading a node — its routes or a node dataset's files — needs `super-admin` (`storage/nodes/nodeAccess.ts`) — `storage/nodes/`, `services/StorageNodeService.ts`, `routes/storage-nodes.routes.ts`
 - `/api/training` — Training job orchestration
 - `/api/models` — Model registry (versions, metrics, lineage, checkpoints). Direct checkpoint upload (TASK-498, contract in `../docs/model-upload.md`): `POST /uploads`, `GET /uploads`, `GET /uploads/:id`, `PUT /uploads/:id/files/:fileId/parts/:partNumber`, `POST /uploads/:id/finish|cancel` — registers a ModelVersion (`sourceKind: 'uploaded'`, id = the upload's id) only once every file is stored and verified; and the stored files back out: `GET /versions/:id/files`, `GET /versions/:id/files/content?path=` — `routes/model-uploads.routes.ts`, `services/modelUpload/`. It shares the dataset upload's session machinery (`services/datasetUpload/uploadSession.ts`, `UploadSink.ts`, `routes/uploadRouteSupport.ts`) and the file answer (`utils/fileResponse.ts`): change those once, for both
 - `/api/deployments` — Fleet deployment (canary, blue-green, rolling)
@@ -439,6 +440,10 @@ Typed error hierarchy in `utils/errors.ts`: `BadRequestError`, `AuthenticationEr
 | `PATROL_PHOTO_DIR` | `./data/patrol-photos`            | Local patrol photo dir (no RustFS) |
 | `PATROL_PHOTO_RETENTION_H` | `72`                      | Control-photo retention, hours |
 | `PATROL_PHOTO_RETENTION_DAYS` | `30`                   | Baseline/finding photo retention, days |
+| `STORAGE_NODES_FILE` | — (`./storage-nodes.yaml` if present) | Storage node list, YAML/JSON (TASK-514); `STORAGE_NODES` takes inline JSON |
+| `STORAGE_NODE_SCAN_INTERVAL_MIN` | `10`                | Node scan + auto-register period; `0` = off |
+| `STORAGE_NODE_SETTLE_SECONDS` | `300`                  | Quiet time before a LeRobot dataset on a node is auto-registered |
+| `STORAGE_NODE_SSH_CONTROL_DIR` | `$TMPDIR/neodem-ssh-<uid>` | ssh ControlMaster sockets; must be writable (else unmultiplexed) |
 
 ## Related Documentation
 

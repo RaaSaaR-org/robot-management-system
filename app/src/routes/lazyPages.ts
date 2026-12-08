@@ -185,6 +185,13 @@ export const LazyDatasetsPage = lazy(() =>
 );
 
 /**
+ * Storage nodes page - datasets that stay on the GPU boxes, read over SSH (TASK-514)
+ */
+export const LazyStorageNodesPage = lazy(() =>
+  import('@/features/training').then((m) => ({ default: m.StorageNodesPage }))
+);
+
+/**
  * Dataset episodes page - Episode viewer with video and joint state chart
  */
 export const LazyDatasetEpisodesPage = lazy(() =>

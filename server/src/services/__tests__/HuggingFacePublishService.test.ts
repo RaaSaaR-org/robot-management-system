@@ -349,6 +349,11 @@ describe('HuggingFacePublishService.publish', () => {
     expect((await refusal(service(fakeHub()).publish('ds-1', { repoId: 'a/b' }, null))).code).toBe('DATASET_IS_VIEW');
     mockDatasetService.get.mockResolvedValueOnce(dataset({ storagePath: 'ds-1/' }));
     expect((await refusal(service(fakeHub()).publish('ds-1', { repoId: 'a/b' }, null))).code).toBe('DATASET_NOT_LOCAL');
+    // A dataset on a storage node (TASK-514) stays on that node: never published from here.
+    for (const storagePath of ['dgx://gpu-node-1/datasets/lab/lerobot/pick_place_sim_v3', 'gpu-node-1:/home/robot/datasets/lab/lerobot/pick_place_sim_v1']) {
+      mockDatasetService.get.mockResolvedValueOnce(dataset({ storagePath }));
+      expect((await refusal(service(fakeHub()).publish('ds-1', { repoId: 'a/b' }, null))).code).toBe('DATASET_NOT_LOCAL');
+    }
     mockDatasetService.get.mockResolvedValueOnce(null);
     expect((await refusal(service(fakeHub()).publish('nope', { repoId: 'a/b' }, null))).status).toBe(404);
   });
