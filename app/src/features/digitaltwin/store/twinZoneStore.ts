@@ -10,6 +10,7 @@
 import { getErrorMessage, getErrorStatus } from '@/shared/utils';
 import { createStore } from '@/store';
 import { twinZoneApi } from '../api/twinZoneApi';
+import { polygonArea } from '../utils/topDownGeometry';
 import type {
   TwinZoneDTO,
   TwinPoint,
@@ -70,6 +71,10 @@ interface TwinZoneStore {
 
 /** A polygon needs at least 3 vertices. */
 const MIN_VERTICES = 3;
+/** A closed draft must enclose at least this much floor (m²); snapping makes zero-area shapes exact. */
+const MIN_AREA_M2 = 1e-4;
+/** Two vertices closer than this (m) are the same corner, e.g. the last corner clicked again. */
+const SAME_VERTEX_M = 1e-6;
 
 export const useTwinZoneStore = createStore<TwinZoneStore>(
   (set, get) => ({
@@ -194,6 +199,8 @@ export const useTwinZoneStore = createStore<TwinZoneStore>(
     addDraftPoint: (point) =>
       set((state) => {
         if (state.mode !== 'draw') state.mode = 'draw';
+        const last = state.draftPoints[state.draftPoints.length - 1];
+        if (last && Math.hypot(last.x - point.x, last.y - point.y) < SAME_VERTEX_M) return;
         state.draftPoints.push(point);
       }),
 
@@ -204,7 +211,7 @@ export const useTwinZoneStore = createStore<TwinZoneStore>(
 
     closeDraft: () => {
       const pts = get().draftPoints;
-      if (pts.length < MIN_VERTICES) return;
+      if (pts.length < MIN_VERTICES || polygonArea(pts) < MIN_AREA_M2) return;
       set((state) => {
         state.pendingPolygon = [...state.draftPoints];
         state.draftPoints = [];

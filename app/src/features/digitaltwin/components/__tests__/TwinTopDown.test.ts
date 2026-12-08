@@ -16,6 +16,7 @@ import {
   labelBoxesCollide,
   layoutZoneLabels,
   makeTopDownTransform,
+  placeZoneLabels,
 } from '../TwinTopDown';
 import type { DigitalTwinDTO, TwinZoneDTO } from '../../types/twin.types';
 
@@ -118,7 +119,7 @@ describe('layoutZoneLabels (TASK-495)', () => {
     expect(label!.box.y + label!.box.h / 2).toBeCloseTo(100);
   });
 
-  it('leaves every name across where the caller does not ask for a fit — the zone editor', () => {
+  it('leaves every name across where the caller does not ask for a fit', () => {
     expect(layoutZoneLabels([AISLE], same).map((l) => l.rotated)).toEqual([false]);
   });
 
@@ -126,6 +127,66 @@ describe('layoutZoneLabels (TASK-495)', () => {
     const squat = rect('s', 'A-VERY-LONG-ZONE-NAME', 0, 0, 40, 30);
     const empty = { ...HALL, id: 'e', points: [] } as TwinZoneDTO;
     expect(layoutZoneLabels([squat, empty], same, 12, true)).toMatchObject([{ zoneId: 's', rotated: false }]);
+  });
+});
+
+describe('layoutZoneLabels — the pill', () => {
+  const same = (p: { x: number; y: number }) => p;
+  const hall = {
+    id: 'h',
+    name: 'HALL',
+    type: 'room',
+    points: [{ x: 100, y: 0 }, { x: 400, y: 0 }, { x: 400, y: 200 }, { x: 100, y: 200 }],
+  } as unknown as TwinZoneDTO;
+
+  it('centres the pill on the name and makes it larger than the name on every side', () => {
+    const [label] = layoutZoneLabels([hall], same, 12, true);
+    const { box, pill } = label!;
+    expect(pill.x + pill.w / 2).toBeCloseTo(250);
+    expect(pill.y + pill.h / 2).toBeCloseTo(100);
+    expect(pill.x).toBeLessThan(box.x);
+    expect(pill.y).toBeLessThan(box.y);
+    expect(pill.w).toBeGreaterThan(box.w);
+    expect(pill.h).toBeGreaterThan(box.h);
+    // How much of the zone the name may run along: across it here.
+    expect(label!.room).toBe(300);
+  });
+});
+
+describe('placeZoneLabels', () => {
+  const same = (p: { x: number; y: number }) => p;
+  const box = (id: string, name: string, x0: number, y0: number, x1: number, y1: number) =>
+    ({
+      id,
+      name,
+      type: 'room',
+      points: [{ x: x0, y: y0 }, { x: x1, y: y0 }, { x: x1, y: y1 }, { x: x0, y: y1 }],
+    }) as unknown as TwinZoneDTO;
+  const big = box('big', 'BIG-HALL', 0, 0, 400, 100);
+  // Its centroid lies 6 px from BIG-HALL's: the two names would cover each other.
+  const small = box('small', 'NOOK', 180, 46, 220, 66);
+  const far = box('far', 'FAR', 600, 0, 800, 100);
+  const area = (z: TwinZoneDTO) => `${z.id} area`;
+
+  it('writes every name that does not cover another, with its area where the zone has room', () => {
+    const zones = [big, far];
+    const placed = placeZoneLabels(layoutZoneLabels(zones, same, 12), zones, { fontSize: 12, details: area });
+    expect(placed.get('big')).toEqual({ detail: 'big area' });
+    expect(placed.get('far')).toEqual({ detail: 'far area' });
+  });
+
+  it('drops the area where it would not fit in the zone, then the name of the smaller zone that would cover a larger one', () => {
+    const zones = [small, big];
+    const placed = placeZoneLabels(layoutZoneLabels(zones, same, 12), zones, { fontSize: 12, details: area });
+    expect(placed.get('big')).toEqual({ detail: 'big area' });
+    expect(placed.has('small')).toBe(false);
+  });
+
+  it('always writes the selected zone, first', () => {
+    const zones = [small, big];
+    const placed = placeZoneLabels(layoutZoneLabels(zones, same, 12), zones, { fontSize: 12, firstId: 'small' });
+    expect(placed.has('small')).toBe(true);
+    expect(placed.has('big')).toBe(false);
   });
 });
 

@@ -12,9 +12,9 @@ import { memo } from 'react';
 import { Pencil, Plus, Shapes, Trash2 } from 'lucide-react';
 import { cn } from '@/shared/utils/cn';
 import { Button, EmptyState, Panel, RowActions, StatusTag, confirm, toast } from '@/shared/components/ui';
-import { useTwinZoneStore, selectTwinDraftPoints, selectTwinZones, TWIN_ZONE_COLORS } from '../store/twinZoneStore';
+import { useTwinZoneStore, selectTwinDraftPoints, selectTwinZones } from '../store/twinZoneStore';
 import type { TwinZoneDTO } from '../types/twin.types';
-import { ZoneLegend, ZONE_TYPE_LABELS } from './ZoneLegend';
+import { ZoneLegend, ZoneSwatch, ZONE_TYPE_LABELS } from './ZoneLegend';
 import { useCanEditSites } from '../hooks/useCanEditSites';
 
 export const ZonePanel = memo(function ZonePanel() {
@@ -98,11 +98,7 @@ export const ZonePanel = memo(function ZonePanel() {
                   onClick={() => selectZone(z.id === selectedZoneId ? null : z.id)}
                   aria-pressed={z.id === selectedZoneId}
                 >
-                  <span
-                    className="inline-block h-2.5 w-2.5 shrink-0 rounded-sm"
-                    style={{ background: z.color || TWIN_ZONE_COLORS[z.type] || 'var(--color-primary)' }}
-                    aria-hidden="true"
-                  />
+                  <ZoneSwatch type={z.type} color={z.color} />
                   <span className="truncate text-sm text-ink-primary">{z.name}</span>
                   <StatusTag tone="neutral" size="sm">{ZONE_TYPE_LABELS[z.type] ?? z.type}</StatusTag>
                 </button>
