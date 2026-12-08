@@ -27,6 +27,8 @@ from __future__ import annotations
 
 import argparse
 import csv
+import http.client
+import io
 import json
 import math
 import os
@@ -44,7 +46,8 @@ from pathlib import Path
 
 HOME = Path.home()
 RMS_HOME = Path(os.environ.get("RMS_HOME", HOME / "rms"))
-JOB_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$")
+# Matched with fullmatch: `$` alone would let a trailing newline through.
+JOB_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
 KINDS = ("collect", "eval")
 TERMINAL = ("completed", "failed", "cancelled")
 
@@ -157,7 +160,8 @@ def node_uri(path: Path | str) -> str:
 
 def parse_node_uri(uri: str) -> Path | None:
     """Local path of a ``dgx://<node>/<root>/<rel>`` URI; None if it names another node or
-    a root this node does not have, or climbs out of its root."""
+    a root this node does not have, has an empty, ``.`` or ``..`` segment, or leads out of
+    its root (also through a symlink)."""
     if not uri or not uri.startswith("dgx://"):
         return None
     host, sep, p = uri[len("dgx://"):].partition("/")
@@ -165,9 +169,21 @@ def parse_node_uri(uri: str) -> Path | None:
         return None
     first, _, rel = p.partition("/")
     named = roots()
-    if first not in named or any(part in ("..", ".") for part in rel.split("/") if part):
+    if first not in named:
         return None
-    return named[first] / rel if rel else named[first]
+    root = named[first]
+    if not rel:
+        return root
+    # An empty segment would make `rel` absolute (`runs//etc` -> /etc), and Path's join
+    # would drop the root.
+    if any(part in ("", ".", "..") for part in rel.split("/")):
+        return None
+    path = root / rel
+    try:
+        path.resolve().relative_to(root.resolve())
+    except (OSError, ValueError):
+        return None
+    return path
 
 
 def roots_problem() -> str | None:
@@ -425,7 +441,7 @@ def run_eval(jd: Path) -> int:
     sheets = sorted((run / "eval" / "sheets").glob("u*.jpg"))
     frames = []
     for s in sheets:
-        m = re.match(r"u(\d+)\.jpg$", s.name)
+        m = re.fullmatch(r"u(\d+)\.jpg", s.name)
         if m:
             frames.append({"episode": int(m.group(1)), "step": 0, "file": s.name, "uri": node_uri(s)})
     modes = failure_modes_by_unit(summary)
@@ -466,7 +482,7 @@ def eval_rows(run: Path) -> list[dict]:
 def cmd_start(a) -> int:
     if a.kind not in KINDS:
         return die(f"unknown kind {a.kind}")
-    if not JOB_ID_RE.match(a.job):
+    if not JOB_ID_RE.fullmatch(a.job):
         return die("invalid job id")
     problem = roots_problem()
     if problem:
@@ -659,10 +675,18 @@ def gpu_util() -> tuple[int, int]:
 
 
 def read_csv_rows(p: Path) -> list[dict]:
+    """The complete rows of a CSV the trainer is appending to. A last line without its
+    newline is still being written (``20,0.`` would read as loss 0.0) and is left out."""
     try:
         with open(p, newline="") as fh:
-            return list(csv.DictReader(fh))
-    except (OSError, csv.Error):
+            text = fh.read()
+    except OSError:
+        return []
+    if not text.endswith("\n"):
+        text = text[:text.rfind("\n") + 1]
+    try:
+        return list(csv.DictReader(io.StringIO(text)))
+    except csv.Error:
         return []
 
 
@@ -750,22 +774,41 @@ def post_terminal(api: Api, path: str, body: dict, delays=None, sleep=time.sleep
                 log(f"{path} for job {body.get('jobId')} refused: HTTP {e.code}")
                 return "refused"
             err = f"HTTP {e.code}"
-        except (urllib.error.URLError, OSError, ValueError) as e:  # tunnel down, server restarting
-            err = str(e)
+        except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as e:
+            err = f"{type(e).__name__}: {e}"  # tunnel down, server restarting, a cut-off answer
         if attempt < len(delays):
             log(f"{path} for job {body.get('jobId')} failed ({err}); retrying in {delays[attempt]} s")
             sleep(delays[attempt])
     return "undelivered"
 
 
-def deliver_terminal(api: Api, path: str, body: dict, delays=None, sleep=time.sleep) -> str:
-    """post_terminal, and keep a report that could not be delivered for the next poll."""
-    outcome = post_terminal(api, path, body, delays, sleep)
-    if outcome == "undelivered":
-        d = spool_dir()
+def keep_terminal(path: str, body: dict) -> Path | None:
+    """Put a terminal report in the spool before it is sent, so a worker that dies while
+    retrying (or is killed) still resends it later. None if the disk refused it."""
+    d = spool_dir()
+    f = d / f"{safe_name(str(body.get('jobId')), 80)}.json"
+    try:
         d.mkdir(parents=True, exist_ok=True)
-        write_json(d / f"{safe_name(str(body.get('jobId')), 80)}.json", {"path": path, "body": body})
-        log(f"could not send {path} for job {body.get('jobId')}; kept in {d} and resent before the next claim")
+        write_json(f, {"path": path, "body": body})
+    except OSError as e:
+        log(f"could not keep {path} for job {body.get('jobId')} on disk ({e}); sending it anyway")
+        return None
+    return f
+
+
+def deliver_terminal(api: Api, path: str, body: dict, delays=None, sleep=time.sleep, on_kept=None) -> str:
+    """Keep a terminal report on disk, send it with post_terminal and drop the kept copy
+    once the server answered. An undelivered one stays for flush_spool before the next claim.
+    ``on_kept`` runs once the report is on disk (or could not be put there)."""
+    kept = keep_terminal(path, body)
+    if on_kept:
+        on_kept()
+    outcome = post_terminal(api, path, body, delays, sleep)
+    if outcome != "undelivered":
+        if kept:
+            kept.unlink(missing_ok=True)
+    elif kept:
+        log(f"could not send {path} for job {body.get('jobId')}; kept in {kept.parent} and resent before the next claim")
     return outcome
 
 
@@ -791,9 +834,9 @@ def flush_spool(api: Api) -> None:
 
 
 def report(api: Api, current: dict, path: str, body: dict) -> str:
-    """The job's one terminal report; afterwards the worker owes the server nothing for it."""
-    current["reported"] = True
-    return deliver_terminal(api, path, body)
+    """The job's one terminal report. Once it is on disk the worker owes the server nothing
+    more for the job: a stop while it is being sent must not add a second, "failed" one."""
+    return deliver_terminal(api, path, body, on_kept=lambda: current.update(reported=True))
 
 
 def install_stop_handlers(stop: dict) -> None:
@@ -1050,7 +1093,7 @@ def main(argv=None) -> int:
     w.add_argument("--poll", type=float, default=10)
     w.add_argument("--once", action="store_true")
     a = ap.parse_args(argv)
-    if getattr(a, "job", None) and not JOB_ID_RE.match(a.job):
+    if getattr(a, "job", None) and not JOB_ID_RE.fullmatch(a.job):
         return die("invalid job id")
     return {"start": cmd_start, "follow": cmd_follow, "status": cmd_status, "cancel": cmd_cancel,
             "_run": cmd_run, "info": cmd_info, "worker": cmd_worker}[a.cmd](a)

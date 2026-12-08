@@ -102,11 +102,11 @@ class FakeSsh extends EventEmitter {
   }
 
   /** The connection ends (ssh exits) — with a result line before it or not. */
-  hangUp(code: number, stderr = ''): void {
+  hangUp(code: number | null, stderr = '', signal: string | null = null): void {
     if (stderr) this.stderr.write(`${stderr}\n`);
     this.stdout.end();
     this.stderr.end();
-    setTimeout(() => this.emit('close', code), 5);
+    setTimeout(() => this.emit('close', code, signal), 5);
   }
 }
 
@@ -224,6 +224,34 @@ describe('DgxRunnerClient.startFollow', () => {
     expect((await handle.done).status).toBe(DETACHED_STATUS);
     await new Promise((r) => setTimeout(r, 20));
     expect(ssh.calls).toHaveLength(1);
+  });
+
+  it.each([
+    [127, 'bash: line 1: /home/u/rms/bin/rms-dgx: No such file or directory', /exit 127: is ~\/rms\/bin\/rms-dgx installed there\?.*No such file/],
+    [2, 'rms-dgx: error: invalid choice: \'-\'', /exit 2\).*invalid choice/],
+    [1, 'Traceback (most recent call last): FileNotFoundError: tmux', /exit 1\).*FileNotFoundError: tmux/],
+  ])('fails at once when the runner itself exits %i without a result', async (code, stderr, message) => {
+    const ssh = fakeSshFactory();
+    const client = new DgxRunnerClient(ENV, ssh.spawn, [1, 1]);
+    const handle = client.startFollow(NODE, 'eval', 'job-15', [], () => {});
+    (await nth(ssh.children, 0)).hangUp(code, stderr);
+    const result = await handle.done;
+    expect(result.status).toBe('failed');
+    expect(result.error).toMatch(message);
+    expect(result.error).not.toMatch(/re-attach/);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(ssh.calls).toHaveLength(1);
+  });
+
+  it('re-attaches when ssh was killed by a signal', async () => {
+    const ssh = fakeSshFactory();
+    const client = new DgxRunnerClient(ENV, ssh.spawn, [1]);
+    const handle = client.startFollow(NODE, 'eval', 'job-16', [], () => {});
+    (await nth(ssh.children, 0)).hangUp(null, '', 'SIGKILL');
+    const second = await nth(ssh.children, 1);
+    second.say({ type: 'result', status: 'completed' });
+    second.hangUp(0);
+    expect((await handle.done).status).toBe('completed');
   });
 
   it('does not retry when ssh cannot be started at all', async () => {

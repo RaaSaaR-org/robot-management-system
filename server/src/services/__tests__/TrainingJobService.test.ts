@@ -59,7 +59,7 @@ vi.mock('../../database/index.js', () => ({
   },
 }));
 
-import { trainingJobService, TrainingJobService } from '../TrainingJobService.js';
+import { trainingJobService, TrainingJobService, nodeDatasetRefusal } from '../TrainingJobService.js';
 import {
   trainingJobRepository as _trainingJobRepository,
   datasetRepository as _datasetRepository,
@@ -291,6 +291,49 @@ describe('submitJob', () => {
 // ===========================================================================
 // submitSimRlJob (TASK-172.C)
 // ===========================================================================
+
+describe('a dataset on a storage node (TASK-515)', () => {
+  const onNode = { id: 'ds-dgx', storagePath: 'dgx://gpu-node-1/datasets/lab/door' };
+  const inStore = { id: 'ds1', storagePath: 'datasets/ds1' };
+
+  it('takes only what the DGX worker on that node can train', () => {
+    expect(nodeDatasetRefusal([onNode], { baseModel: 'diffusion' })).toBeNull();
+    expect(nodeDatasetRefusal([inStore], { baseModel: 'smolvla', mixture: true, initFrom: true })).toBeNull();
+    expect(nodeDatasetRefusal([onNode], { baseModel: 'smolvla' })).toMatch(/'diffusion' only, not 'smolvla'/);
+    expect(nodeDatasetRefusal([inStore, onNode], { baseModel: 'diffusion', mixture: true })).toMatch(/ds-dgx.*mixture/);
+    expect(nodeDatasetRefusal([onNode], { baseModel: 'diffusion', initFrom: true })).toMatch(/from scratch/);
+    expect(nodeDatasetRefusal([onNode], { kind: 'reward_model' })).toMatch(/reward_model job reads its dataset from the object store/);
+  });
+
+  it('refuses a training job no worker could ever claim, before anything is written', async () => {
+    datasetRepository.findById.mockResolvedValue(makeDataset({ id: 'ds-dgx', status: 'ready', storagePath: onNode.storagePath }));
+    await expect(
+      trainingJobService.submitJob({ datasetId: 'ds-dgx', baseModel: 'smolvla', fineTuneMethod: 'lora' })
+    ).rejects.toMatchObject({ statusCode: 400, message: expect.stringContaining("'diffusion' only") });
+    expect(trainingJobRepository.create).not.toHaveBeenCalled();
+  });
+
+  it('refuses reward and annotate jobs on it', async () => {
+    datasetRepository.findById.mockResolvedValue(makeDataset({ id: 'ds-dgx', status: 'ready', storagePath: onNode.storagePath }));
+    await expect(
+      trainingJobService.submitRewardModelJob({ datasetId: 'ds-dgx', rewardType: 'robometer' })
+    ).rejects.toMatchObject({ statusCode: 400 });
+    await expect(trainingJobService.submitAnnotateJob({ datasetId: 'ds-dgx' })).rejects.toMatchObject({ statusCode: 400 });
+    expect(trainingJobRepository.create).not.toHaveBeenCalled();
+  });
+
+  it('accepts a diffusion job from scratch on it', async () => {
+    setJobQueue(null);
+    datasetRepository.findById.mockResolvedValue(makeDataset({ id: 'ds-dgx', status: 'ready', storagePath: onNode.storagePath }));
+    trainingJobRepository.create.mockResolvedValue(makeJob({ id: 'job-dgx' }));
+    const job = await trainingJobService.submitJob({
+      datasetId: 'ds-dgx',
+      baseModel: 'diffusion' as never,
+      fineTuneMethod: 'full' as never,
+    });
+    expect(job.id).toBe('job-dgx');
+  });
+});
 
 describe('submitSimRlJob', () => {
   it('throws when the scene does not exist', async () => {

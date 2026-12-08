@@ -70,6 +70,14 @@ interface AttemptOutcome {
   sawEvent: boolean;
   /** ssh could not be started at all — retrying cannot help. */
   spawnError: string | null;
+  /**
+   * The connection itself ended: ssh exits 255 for its own errors (and for a
+   * remote side that died of a signal), or ssh was killed. Any other exit is
+   * the runner's own answer — not installed (127), an old runner without `-`
+   * (2), a crash (1) — and starting it again cannot help.
+   */
+  connectionLost: boolean;
+  exitCode: number | null;
   detail: string;
 }
 
@@ -137,12 +145,14 @@ export class DgxRunnerClient {
    * Start (or re-attach to) a job and follow it to the end. `onEvent` sees
    * every progress line; `done` resolves with the result line.
    *
-   * When the connection ends without a result (network drop, sshd restart,
-   * node reboot) the same `start --job <id>` is run again after the
-   * next delay of `reattachDelaysMs`; the runner re-attaches to the running job
-   * or replays the result of one that ended. An attempt that delivered any line
-   * resets the count. Only when every delay is used up does `done` resolve as a
-   * failure. After `stop()` or `shutdown()` it resolves as `DETACHED_STATUS`.
+   * When the connection ends without a result (ssh exit 255 or a signal:
+   * network drop, sshd restart, node reboot) the same `start --job <id>` is
+   * run again after the next delay of `reattachDelaysMs`; the runner
+   * re-attaches to the running job or replays the result of one that ended. An
+   * attempt that delivered any line resets the count. Only when every delay is
+   * used up does `done` resolve as a failure. Any other exit without a result
+   * is the runner failing, which no retry fixes: `done` fails at once with its
+   * stderr. After `stop()` or `shutdown()` it resolves as `DETACHED_STATUS`.
    */
   startFollow(
     node: RunnerNode,
@@ -193,6 +203,15 @@ export class DgxRunnerClient {
         if (detachedNow()) return finish({ type: 'result', status: DETACHED_STATUS });
         if (outcome.spawnError) {
           return finish({ type: 'result', status: 'failed', error: `ssh spawn error: ${outcome.spawnError}` });
+        }
+        if (!outcome.connectionLost) {
+          return finish({
+            type: 'result',
+            status: 'failed',
+            error:
+              `The DGX runner on ${node.id} ended without a result (exit ${outcome.exitCode ?? '?'}` +
+              `${outcome.exitCode === 127 ? `: is ${node.runner.bin} installed there?` : ''}): ${outcome.detail}`,
+          });
         }
         if (outcome.sawEvent) failures = 0;
         if (failures >= this.reattachDelaysMs.length) {
@@ -272,14 +291,23 @@ export class DgxRunnerClient {
         });
       }
       child.on('error', (err) =>
-        end({ result: null, sawEvent, spawnError: err.message, detail: `ssh spawn error: ${err.message}` })
+        end({
+          result: null,
+          sawEvent,
+          spawnError: err.message,
+          connectionLost: false,
+          exitCode: null,
+          detail: `ssh spawn error: ${err.message}`,
+        })
       );
-      child.on('close', (code) =>
+      child.on('close', (code, signal) =>
         end({
           result,
           sawEvent,
           spawnError: null,
-          detail: stderrTail.slice(-3).join(' | ') || `ssh exit ${code ?? '?'}`,
+          connectionLost: code === 255 || signal !== null,
+          exitCode: code,
+          detail: stderrTail.slice(-3).join(' | ') || (signal ? `ssh killed by ${signal}` : `ssh exit ${code ?? '?'}`),
         })
       );
     });

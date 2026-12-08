@@ -604,6 +604,35 @@ describe('claimNextPendingJob', () => {
       expect(await trainingOrchestrator.claimNextPendingJob('gone-dp', 'cuda', ['supervised'], [], ['diffusion'], 'gone-node')).toBeNull();
     });
 
+    it('looks past a full page of jobs for the other kind of worker, both ways', async () => {
+      // 60 pending, newest first: page 1 holds 50 jobs only one kind of worker can take,
+      // page 2 the 10 oldest, for the other kind.
+      const pages = (newest: (i: number) => TrainingJob, oldest: (i: number) => TrainingJob) => {
+        const all = [...Array.from({ length: 50 }, (_, i) => newest(i)), ...Array.from({ length: 10 }, (_, i) => oldest(i))];
+        queue(all);
+        trainingJobRepository.findAll.mockImplementation((async (params?: { page?: number; pageSize?: number }) => {
+          const page = params?.page ?? 1;
+          const size = params?.pageSize ?? 50;
+          return {
+            data: all.slice((page - 1) * size, page * size),
+            pagination: { page, pageSize: size, total: all.length, totalPages: Math.ceil(all.length / size) },
+          };
+        }) as never);
+      };
+      const dp = 'diffusion' as TrainingJob['baseModel'];
+
+      pages((i) => makeJob({ id: `node1-${i}`, datasetId: 'ds-node1', baseModel: dp }),
+        (i) => makeJob({ id: `plain-${i}`, datasetId: 'ds-plain', baseModel: dp }));
+      expect((await trainingOrchestrator.claimNextPendingJob('old-worker', 'cuda'))?.id).toBe('plain-9');
+
+      pages((i) => makeJob({ id: `plain-${i}`, datasetId: 'ds-plain', baseModel: dp }),
+        (i) => makeJob({ id: `node1-${i}`, datasetId: 'ds-node1', baseModel: dp }));
+      const onNode = await trainingOrchestrator.claimNextPendingJob(
+        'gpu-node-1-dp', 'cuda', ['supervised'], [], ['diffusion'], 'gpu-node-1',
+      );
+      expect(onNode?.id).toBe('node1-9');
+    });
+
     it('routes a mixture by all of its members', async () => {
       const sameNode = makeJob({ id: 'mix-same', datasetId: 'ds-node1', baseModel: 'diffusion' as TrainingJob['baseModel'] });
       const mixed = makeJob({ id: 'mix-mixed', datasetId: 'ds-node1', baseModel: 'diffusion' as TrainingJob['baseModel'] });
@@ -792,6 +821,36 @@ describe('completeJob', () => {
     expect(res).toEqual({ job: null, modelVersionId: null });
   });
 
+  it('answers a resent /complete with the model the first one registered', async () => {
+    trainingJobRepository.findById.mockResolvedValue(
+      makeJob({ status: 'completed', progress: 100, modelVersionId: 'mv1' } as Partial<TrainingJob>)
+    );
+    const events: unknown[] = [];
+    trainingOrchestrator.on('model:completed', (e) => events.push(e));
+
+    const res = await trainingOrchestrator.completeJob(req);
+
+    expect(res.modelVersionId).toBe('mv1');
+    expect(modelVersionRepository.create).not.toHaveBeenCalled();
+    expect(trainingJobService.updateJobStatus).not.toHaveBeenCalled();
+    expect(modelCheckpointRepository.attachToModelVersion).not.toHaveBeenCalled();
+    expect(events).toEqual([]);
+    trainingOrchestrator.removeAllListeners('model:completed');
+  });
+
+  it('registers one model when two /complete for the same job overlap', async () => {
+    trainingJobRepository.findById.mockResolvedValue(makeJob({ status: 'running' }));
+    trainingJobService.updateJobStatus.mockResolvedValue(makeJob({ status: 'completed', progress: 100 }));
+    datasetRepository.findById.mockResolvedValue(makeDataset({ skillId: 'skillX' }));
+    modelVersionRepository.create.mockResolvedValue({ id: 'mv1' } as never);
+
+    const [a, b] = await Promise.all([trainingOrchestrator.completeJob(req), trainingOrchestrator.completeJob(req)]);
+
+    expect(a.modelVersionId).toBe('mv1');
+    expect(b.modelVersionId).toBe('mv1');
+    expect(modelVersionRepository.create).toHaveBeenCalledTimes(1);
+  });
+
   it('completes the job and creates a model version', async () => {
     trainingJobRepository.findById.mockResolvedValue(makeJob({ status: 'running' }));
     const completed = makeJob({ status: 'completed', progress: 100 });
@@ -972,6 +1031,22 @@ describe('failJob', () => {
       { errorMessage: 'OOM' }
     );
   });
+
+  it.each(['completed', 'failed', 'cancelled'] as const)(
+    'leaves a job that is already %s as it is',
+    async (status) => {
+      trainingJobRepository.findById.mockResolvedValue(makeJob({ status }));
+      const events: unknown[] = [];
+      trainingOrchestrator.on('model:failed', (e) => events.push(e));
+
+      const res = await trainingOrchestrator.failJob({ jobId: 'job1', error: 'the node\'s training worker stopped' });
+
+      expect(res?.status).toBe(status);
+      expect(trainingJobService.updateJobStatus).not.toHaveBeenCalled();
+      expect(events).toEqual([]);
+      trainingOrchestrator.removeAllListeners('model:failed');
+    }
+  );
 
   it('records the last checkpoint when provided', async () => {
     const req: WorkerFailedRequest = {

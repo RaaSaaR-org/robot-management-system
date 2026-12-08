@@ -655,13 +655,14 @@ class CosmosSyntheticService extends EventEmitter {
     if (result.status !== 'completed') {
       return this.fail(job, result.error ? String(result.error) : 'collection failed on the DGX node');
     }
-    // The dataset must be a directory inside one of the node's roots: that is
-    // the only place the storage layer reads it from.
+    // The reported URI must name a path inside one of the node's roots (and not
+    // a root itself): that is the only place the storage layer reads a dataset
+    // from. Checked as a path, not on the node; the runner has just written it.
     const location = parseNodeStoragePath(typeof result.datasetUri === 'string' ? result.datasetUri : null, [node]);
     if (!location || typeof location === 'string' || !location.rel) {
       return this.fail(
         job,
-        `The DGX runner reported the dataset at ${String(result.datasetUri)}, which is not a directory inside a root of storage node "${node.id}"`,
+        `The DGX runner reported the dataset at ${String(result.datasetUri)}, which is not a path inside a root of storage node "${node.id}"`,
       );
     }
     this.update(job, { status: 'registering', phase: 'Registering dataset', progress: 96 });

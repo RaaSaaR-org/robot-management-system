@@ -53,6 +53,30 @@ class UriTests(unittest.TestCase):
         self.assertIsNone(rms.parse_node_uri("dgx://dgx-test/datasets/../../etc"))
         self.assertIsNone(rms.parse_node_uri("dgx://dgx-test/datasets/a/./b"))
 
+    def test_a_uri_cannot_lead_out_of_its_root(self):
+        for uri in ("dgx://dgx-test/runs//etc/passwd", "dgx://dgx-test/runs/x//y", "dgx://dgx-test/runs/x/..",
+                    "dgx://dgx-test/runs/x/", "dgx://dgx-test/runs/./x"):
+            with self.subTest(uri=uri):
+                self.assertIsNone(rms.parse_node_uri(uri))
+        self.assertEqual(rms.parse_node_uri("dgx://dgx-test/runs/"), Path("/home/u/runs"))
+
+    def test_a_symlink_out_of_the_root_is_refused(self):
+        saved = dict(rms.CFG)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "runs"
+            (root / "ok").mkdir(parents=True)
+            os.symlink("/etc", root / "out")
+            try:
+                rms.CFG["RMS_ROOTS"] = f"runs={root}"
+                self.assertEqual(rms.parse_node_uri("dgx://dgx-test/runs/ok"), root / "ok")
+                self.assertIsNone(rms.parse_node_uri("dgx://dgx-test/runs/out/passwd"))
+            finally:
+                rms.CFG.clear()
+                rms.CFG.update(saved)
+
+    def test_the_worker_fallback_refuses_an_escaping_storage_path(self):
+        self.assertIsNone(rms.dataset_local_path({"storagePath": "dgx://dgx-test/datasets//etc", "nodeLocation": None}))
+
     def test_other_node_and_garbage_are_rejected(self):
         self.assertIsNone(rms.parse_node_uri("dgx://other/datasets/x"))
         self.assertIsNone(rms.parse_node_uri("s3://bucket/x"))
@@ -95,9 +119,10 @@ class NameTests(unittest.TestCase):
         self.assertEqual(rms.session_name("eval", "a1f4eabf-5cbc"), "rms-eval-a1f4eabf")
 
     def test_job_id_pattern(self):
-        self.assertTrue(rms.JOB_ID_RE.match("a1f4eabf-5cbc-42fb-9464-59aa328c59b5"))
-        self.assertFalse(rms.JOB_ID_RE.match("x; rm -rf /"))
-        self.assertFalse(rms.JOB_ID_RE.match("../up"))
+        self.assertTrue(rms.JOB_ID_RE.fullmatch("a1f4eabf-5cbc-42fb-9464-59aa328c59b5"))
+        self.assertFalse(rms.JOB_ID_RE.fullmatch("x; rm -rf /"))
+        self.assertFalse(rms.JOB_ID_RE.fullmatch("../up"))
+        self.assertFalse(rms.JOB_ID_RE.fullmatch("e1\n"))  # `$` would have let this through
 
 
 class TrainArgsTests(unittest.TestCase):
@@ -285,6 +310,23 @@ class ReattachTests(TempNode):
         self.assertEqual(rc, 0)
         self.assertEqual(lines[-1]["metrics"], {"successRate": 1.0})
 
+    def test_start_refuses_a_checkpoint_that_leads_out_of_its_root(self):
+        saved = sys.stdin
+        sys.stdin = io.StringIO(json.dumps(["start", "eval", "--job", "e2", "--checkpoint",
+                                            "dgx://dgx-test/runs//tmp/evil", "--starts", "2"]) + "\n")
+        try:
+            rc, lines = self.run_main(["-"])
+        finally:
+            sys.stdin = saved
+        self.assertEqual(rc, 2)
+        self.assertIn("checkpoint is not on this node", lines[-1]["error"])
+        self.assertFalse(rms.job_dir("eval", "e2").exists())
+
+    def test_a_job_id_with_a_trailing_newline_is_refused(self):
+        rc, lines = self.run_main(["status", "eval", "--job", "e1\n"])
+        self.assertEqual(rc, 2)
+        self.assertIn("invalid job id", lines[-1]["error"])
+
     def test_start_refuses_a_config_whose_runs_are_outside_every_root(self):
         rms.CFG["RMS_RUNS"] = str(self.root / "elsewhere")
         rc, lines = self.run_main(["start", "collect", "--job", "c3", "--episodes", "2", "--name", "x"])
@@ -321,10 +363,13 @@ class CsvRowTests(unittest.TestCase):
     def test_reads_a_csv_whose_last_line_is_cut_off(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "train_log.csv"
+            # Without its newline the last line is still being written: `20,0.` is not loss 0.0.
             p.write_text("step,loss,lr\n10,0.5,0.0001\n20,0.")
-            self.assertEqual(rms.last_parsed(rms.read_csv_rows(p), rms.parse_train_row)[0], 20)
-            p.write_text("step,loss,lr\n10,0.5,0.0001\n20,")
-            self.assertEqual(rms.last_parsed(rms.read_csv_rows(p), rms.parse_train_row)[0], 10)
+            self.assertEqual(rms.last_parsed(rms.read_csv_rows(p), rms.parse_train_row), (10, 0.5, 0.0001))
+            p.write_text("step,loss,lr\n10,0.5,0.0001\n20,0.25,0.0001\n")
+            self.assertEqual(rms.last_parsed(rms.read_csv_rows(p), rms.parse_train_row), (20, 0.25, 0.0001))
+            p.write_text("step,lo")
+            self.assertEqual(rms.read_csv_rows(p), [])
             self.assertEqual(rms.read_csv_rows(Path(d) / "missing.csv"), [])
 
     def test_checkpoint_links_are_not_epochs(self):
@@ -378,6 +423,21 @@ class TerminalReportTests(TempNode):
                          "delivered")
         self.assertEqual(sleeps, [1, 2, 3])
         self.assertEqual(len(api.posts), 4)
+
+    def test_a_cut_off_answer_is_retried_too(self):
+        import http.client
+        api = FakeApi(fail={"/c": [http.client.IncompleteRead(b"{"), http.client.RemoteDisconnected("gone")]})
+        self.assertEqual(rms.post_terminal(api, "/c", {"jobId": "j"}, delays=(0, 0), sleep=lambda s: None), "delivered")
+        self.assertEqual(len(api.posts), 3)
+
+    def test_the_report_is_on_disk_while_it_is_sent_and_gone_once_delivered(self):
+        seen = []
+        api = FakeApi(on_post=lambda path, body: seen.append(len(list(rms.spool_dir().glob("*.json")))))
+        current = {"jid": "j2", "reported": False}
+        self.assertEqual(rms.report(api, current, "/training/workers/complete", {"jobId": "j2"}), "delivered")
+        self.assertEqual(seen, [1])  # a worker killed mid-send would still resend it
+        self.assertTrue(current["reported"])
+        self.assertEqual(list(rms.spool_dir().glob("*.json")), [])
 
     def test_a_refusal_is_not_retried(self):
         api = FakeApi(fail={"/c": [http_error(404)]})

@@ -59,10 +59,13 @@ server that is a reverse tunnel bound to the node's loopback only:
 `ssh -N -R 127.0.0.1:13001:127.0.0.1:3001 gpu-node-1`.
 
 It claims with `baseModels: ['diffusion']` and `nodeId: <RMS_NODE>`, and the server routes
-by where the dataset lives: this worker gets only `diffusion` jobs whose dataset (every
-member, for a mixture) is stored on this node, and an ordinary worker, which sends no
-`nodeId`, never gets a job whose dataset is on a node. The worker does not download
-datasets, so jobs on object-store datasets stay with the ordinary workers. `RMS_NODE` must
+by where the dataset lives: this worker gets only `diffusion` jobs whose dataset is stored
+on this node, and an ordinary worker, which sends no `nodeId`, never gets a job whose
+dataset is on a node. The worker does not download datasets, so jobs on object-store
+datasets stay with the ordinary workers. It trains one dataset from scratch, so the server
+refuses, at submission (400), any job on a node dataset this worker could never take:
+another base model, a mixture, a start from another model or checkpoint, reward and
+annotate jobs. `RMS_NODE` must
 therefore be this node's id in the server's storage-node config. The claim carries
 `dataset.nodeLocation` (`{nodeId, path}`), which the server resolves from the dataset's
 `dgx://` URI; the worker trains that directory in place and falls back to parsing the URI

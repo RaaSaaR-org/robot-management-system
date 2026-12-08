@@ -76,5 +76,10 @@ model list is filtered server-side; rollouts record the runner's task. Then the 
 SSH/URI/node layer went: the runner is `runner:` on a storage node (no `DGX_RUNNER_*`
 variables), the client reuses the storage nodes' `sshArgs`, `parseNodeStoragePath` and
 `readWhole`, and the runner reports root-relative URIs only (`node_uri` refuses a path
-outside its roots, `fetch` is gone).
+outside its roots, `fetch` is gone). A second review then closed these: a node URI cannot
+leave its root (empty segments, symlinks); the client fails at once when the runner exits
+without a result and re-attaches only on ssh exit 255 or a signal; a claim pages through
+every pending job, oldest first; a resent `/complete` or `/failed` changes nothing; jobs on
+a node dataset that the node's worker cannot train are refused at submission (400); the
+worker skips a half-written last CSV line and spools its terminal report before sending it.
 Follow-up: [[TASK-517]] (collect re-attach after a restart).

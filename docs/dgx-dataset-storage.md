@@ -379,7 +379,10 @@ either:
 A training job in NeoDEM can name the dataset row as usual. Such a job goes
 only to a worker that claims with that node's id (`nodeId` in
 `POST /api/training/workers/claim`); a worker elsewhere has no copy and never
-gets it. The claim carries `dataset.nodeLocation` (`{nodeId, path}`, resolved
+gets it. That worker (the DGX runner) trains `diffusion` from scratch on one
+dataset, so a job on a node dataset that asks for anything else (another base
+model, a mixture, a start from other weights, a reward or annotate job) is
+refused at submission with 400. The claim carries `dataset.nodeLocation` (`{nodeId, path}`, resolved
 by `StorageNodeService.nodeLocalPath`), so the worker on the DGX trains the
 directory in place (`dgx-runner/`, TASK-515).
 
