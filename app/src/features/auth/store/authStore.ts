@@ -68,6 +68,21 @@ async function serverNeedsNoSignIn(): Promise<boolean> {
   return loaded && flags.signInRequired === false;
 }
 
+/**
+ * Whether the last feature snapshot said in so many words that this server
+ * requires sign-in (TASK-518). Read after `serverNeedsNoSignIn`, which fetched
+ * it; a snapshot that never arrived is not a yes.
+ */
+function signInKnownRequired(): boolean {
+  const { loaded, flags } = useFeaturesStore.getState();
+  return loaded && flags.signInRequired === true;
+}
+
+/** The dev server and the static demo build sign in a bundled user that has no token. */
+function signsInBundledUser(): boolean {
+  return import.meta.env.DEV || import.meta.env.VITE_DEMO_MODE === 'true';
+}
+
 // ============================================================================
 // STORE
 // ============================================================================
@@ -245,9 +260,21 @@ export const useAuthStore = createStore<AuthStore>(
 
         // Sign-in is required, or the server could not say yet (see the
         // feature-snapshot subscription below the store). A persisted session
-        // is left as it is: the dev server and the static demo build sign in
-        // their bundled user without a token.
+        // is left as it is on the dev server and the static demo build: they
+        // sign in their bundled user without a token. Anywhere else a
+        // remembered user without a token cannot make a single request: a
+        // session carried over from a dev server, or one whose refresh token
+        // was refused, would show the shell with every page failing on "No
+        // authentication token provided" and never offer the sign-in form
+        // (TASK-518). Once the server has said that sign-in is required, it
+        // goes. A snapshot that did not arrive says nothing, so it stays.
+        const signInConfirmed = signInKnownRequired();
         set((state) => {
+          if (remembered && signInConfirmed && !signsInBundledUser()) {
+            state.user = null;
+            state.isAuthenticated = false;
+            state.mustChangePassword = false;
+          }
           state.isInitialized = true;
         });
         return;
