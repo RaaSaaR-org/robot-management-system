@@ -3,7 +3,7 @@ id: "TASK-518"
 aliases: []
 title: "A session without a token no longer hides the sign-in form"
 slug: "a-session-without-a-token-no-longer-hides-the-sign-in-form"
-status: "in-progress"         # backlog | todo | in-progress | review | done | cancelled
+status: "review"              # backlog | todo | in-progress | review | done | cancelled
 priority: 2                   # 1=critical, 2=high, 3=medium, 4=low
 owner: "claude"
 projects: []
