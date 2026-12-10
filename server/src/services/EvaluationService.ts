@@ -34,7 +34,10 @@ export interface RewardModelJobResponse {
 }
 
 export interface RecordEpisodeDto {
-  robotId: string;
+  /** Absent for a simulated rollout: it ran on no robot (TASK-242). */
+  robotId?: string | null;
+  /** 'real' (default) or 'sim'. Only 'real' rows count as hardware evidence. */
+  source?: 'real' | 'sim';
   modelVersion: string;
   taskPrompt: string;
   startedAt: string | Date;
@@ -190,7 +193,8 @@ export class EvaluationService {
   async recordEpisode(dto: RecordEpisodeDto) {
     const episode = await prisma.evaluationEpisode.create({
       data: {
-        robotId: dto.robotId,
+        robotId: dto.robotId ?? null,
+        source: dto.source ?? 'real',
         modelVersion: dto.modelVersion,
         taskPrompt: dto.taskPrompt,
         startedAt: new Date(dto.startedAt),

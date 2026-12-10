@@ -115,13 +115,28 @@ evaluationRoutes.get('/rewards', async (req: Request, res: Response) => {
 evaluationRoutes.post('/episodes', async (req: Request, res: Response) => {
   try {
     const { robotId, modelVersion, taskPrompt, startedAt, endedAt, durationMs, success, errorType, videoUrl, metadata } = req.body;
+    // A simulated rollout ran on no robot and must never pass for hardware
+    // evidence; without `source` an episode is a real one, as before.
+    const source = req.body.source ?? 'real';
+    if (source !== 'real' && source !== 'sim') {
+      return res.status(400).json({ error: "source must be 'real' or 'sim'" });
+    }
 
-    if (!robotId || !modelVersion || !taskPrompt) {
+    if ((source === 'real' && !robotId) || !modelVersion || !taskPrompt) {
       return res.status(400).json({ error: 'robotId, modelVersion, and taskPrompt are required' });
+    }
+    const start = new Date(startedAt);
+    const end = new Date(endedAt);
+    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end < start) {
+      return res.status(400).json({ error: 'startedAt and endedAt must be dates, endedAt not before startedAt' });
+    }
+    if (typeof durationMs !== 'number' || !Number.isFinite(durationMs) || durationMs < 0) {
+      return res.status(400).json({ error: 'durationMs must be a number of milliseconds' });
     }
 
     const episode = await evaluationService.recordEpisode({
-      robotId,
+      source,
+      robotId: robotId || null,
       modelVersion,
       taskPrompt,
       startedAt,
