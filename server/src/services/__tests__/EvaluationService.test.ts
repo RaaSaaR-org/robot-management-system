@@ -57,12 +57,31 @@ describe('recordEpisode', () => {
       include: unknown;
     };
     expect(arg.data.robotId).toBe('r1');
+    expect(arg.data.source).toBe('real');
     expect(arg.data.startedAt).toBeInstanceOf(Date);
     expect(arg.data.endedAt).toBeInstanceOf(Date);
     expect(arg.data.metadata).toBe(JSON.stringify({ foo: 'bar' }));
     expect(arg.data.errorType).toBeNull();
     expect(arg.data.videoUrl).toBeNull();
     expect(arg.include).toEqual({ robot: true });
+  });
+
+  it('stores a simulated rollout as source sim, on no robot', async () => {
+    prisma.evaluationEpisode.create.mockResolvedValue({ id: 'e3' } as never);
+
+    await evaluationService.recordEpisode({
+      source: 'sim',
+      modelVersion: 'v1',
+      taskPrompt: 'open the door',
+      startedAt: new Date(),
+      endedAt: new Date(),
+      durationMs: 100,
+      success: true,
+    });
+
+    const arg = prisma.evaluationEpisode.create.mock.calls[0][0] as { data: Record<string, unknown> };
+    expect(arg.data.source).toBe('sim');
+    expect(arg.data.robotId).toBeNull();
   });
 
   it('defaults metadata to "{}" when not provided', async () => {

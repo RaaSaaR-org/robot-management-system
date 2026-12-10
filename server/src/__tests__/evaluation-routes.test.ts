@@ -119,6 +119,8 @@ describe('Evaluation Routes', () => {
           taskPrompt: 'pick up the cube',
           success: true,
           durationMs: 1234,
+          startedAt: '2026-12-10T10:00:00.000Z',
+          endedAt: '2026-12-10T10:00:01.234Z',
         });
 
       expect(response.status).toBe(201);
@@ -131,8 +133,49 @@ describe('Evaluation Routes', () => {
           taskPrompt: 'pick up the cube',
           success: true,
           durationMs: 1234,
+          source: 'real',
         })
       );
+    });
+
+    it('records a simulated rollout without a robot as source sim', async () => {
+      mockEvaluationService.recordEpisode.mockResolvedValue(EPISODE);
+
+      const response = await request(app)
+        .post('/api/evaluation/episodes')
+        .send({
+          source: 'sim',
+          modelVersion: 'door-policy-7',
+          taskPrompt: 'open the door',
+          success: false,
+          durationMs: 146000,
+          startedAt: '2026-12-10T10:00:00.000Z',
+          endedAt: '2026-12-10T10:02:26.000Z',
+        });
+
+      expect(response.status).toBe(201);
+      expect(mockEvaluationService.recordEpisode).toHaveBeenCalledWith(
+        expect.objectContaining({ source: 'sim', robotId: null, modelVersion: 'door-policy-7' })
+      );
+    });
+
+    it.each([
+      [{ source: 'hil' }, "source must be 'real' or 'sim'"],
+      [{ startedAt: 'yesterday' }, /startedAt and endedAt must be dates/],
+      [{ endedAt: '2026-12-10T09:00:00.000Z' }, /endedAt not before startedAt/],
+      [{ durationMs: undefined }, 'durationMs must be a number of milliseconds'],
+      [{ robotId: undefined }, 'robotId, modelVersion, and taskPrompt are required'],
+    ])('refuses %j', async (change, error) => {
+      const response = await request(app)
+        .post('/api/evaluation/episodes')
+        .send({
+          robotId: 'robot-1', modelVersion: 'smolvla-v1', taskPrompt: 'pick up the cube', success: true, durationMs: 1,
+          startedAt: '2026-12-10T10:00:00.000Z', endedAt: '2026-12-10T10:00:01.000Z', ...change,
+        });
+
+      expect(response.status).toBe(400);
+      expect(response.body.error).toMatch(error);
+      expect(mockEvaluationService.recordEpisode).not.toHaveBeenCalled();
     });
 
     it('returns 400 when required fields are missing', async () => {
@@ -154,6 +197,10 @@ describe('Evaluation Routes', () => {
           robotId: 'robot-1',
           modelVersion: 'smolvla-v1',
           taskPrompt: 'pick up the cube',
+          success: true,
+          durationMs: 1,
+          startedAt: '2026-12-10T10:00:00.000Z',
+          endedAt: '2026-12-10T10:00:01.000Z',
         });
 
       expect(response.status).toBe(400);
