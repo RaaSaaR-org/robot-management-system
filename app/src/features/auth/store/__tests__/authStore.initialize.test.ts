@@ -2,11 +2,13 @@
  * @file authStore.initialize.test.ts
  * @description A session this browser already knows opens the shell without
  *              waiting for /auth/me, and survives /auth/me being throttled or
- *              down; only the server refusing it ends it (TASK-482).
+ *              down; only the server refusing it ends it (TASK-482). A
+ *              remembered user without a token goes once the server says
+ *              sign-in is required, outside dev and demo builds (TASK-518).
  * @feature auth
  */
 
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 const api = vi.hoisted(() => ({
   refresh: vi.fn(),
@@ -128,6 +130,73 @@ describe('initialize signed out', () => {
     await useAuthStore.getState().initialize();
     expect(useAuthStore.getState().isInitialized).toBe(true);
     expect(api.getCurrentUser).not.toHaveBeenCalled();
+  });
+});
+
+describe('initialize on a server that requires sign-in, for a remembered user with no token', () => {
+  // A session carried over from the dev server's bundled user, or one whose
+  // refresh token was refused: every request would fail on "No authentication
+  // token provided" while the shell stays up (TASK-518).
+  const STALE = { id: 'dev-user-001', name: 'Dev Admin', role: 'super-admin' } as never;
+
+  function snapshot(signInRequired: boolean | null) {
+    useFeaturesStore.setState({
+      loaded: false,
+      fetch: async () => {
+        if (signInRequired === null) return; // the snapshot never arrives
+        useFeaturesStore.setState((state) => ({
+          loaded: true,
+          flags: { ...state.flags, signInRequired },
+        }));
+      },
+    } as never);
+  }
+
+  beforeEach(() => {
+    reset('none');
+    useAuthStore.setState({ user: STALE, isAuthenticated: true });
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it('drops the session in a production build, so the sign-in form shows', async () => {
+    vi.stubEnv('DEV', false);
+    snapshot(true);
+
+    await useAuthStore.getState().initialize();
+
+    expect(useAuthStore.getState()).toMatchObject({ isInitialized: true, isAuthenticated: false, user: null });
+    expect(api.getCurrentUser).not.toHaveBeenCalled();
+  });
+
+  it('keeps it on the dev server, which signs its bundled user in without a token', async () => {
+    vi.stubEnv('DEV', true);
+    snapshot(true);
+
+    await useAuthStore.getState().initialize();
+
+    expect(useAuthStore.getState()).toMatchObject({ isInitialized: true, isAuthenticated: true, user: STALE });
+  });
+
+  it('keeps it in the static demo build', async () => {
+    vi.stubEnv('DEV', false);
+    vi.stubEnv('VITE_DEMO_MODE', 'true');
+    snapshot(true);
+
+    await useAuthStore.getState().initialize();
+
+    expect(useAuthStore.getState()).toMatchObject({ isAuthenticated: true, user: STALE });
+  });
+
+  it('keeps it while the server has not said whether sign-in is required', async () => {
+    vi.stubEnv('DEV', false);
+    snapshot(null);
+
+    await useAuthStore.getState().initialize();
+
+    expect(useAuthStore.getState()).toMatchObject({ isInitialized: true, isAuthenticated: true, user: STALE });
   });
 });
 
