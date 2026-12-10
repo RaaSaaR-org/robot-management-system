@@ -80,7 +80,8 @@ const app = createApp();
 // /uploads/:id/finish and /cancel.
 // TASK-514 adds three on the guarded /api/storage-nodes mount (storage nodes):
 // POST /auto-register, /:nodeId/scan and /:nodeId/register.
-const EXPECTED_WRITE_ROUTES = 400;
+// TASK-520 adds one on the guarded /api/simulation mount: POST /scenes/isaac.
+const EXPECTED_WRITE_ROUTES = 401;
 
 /** Writes on `UNGUARDED_WRITE_MOUNTS`: 13 on /api/auth, 12 on the two worker mounts. */
 const EXPECTED_UNGUARDED_WRITES = 25;

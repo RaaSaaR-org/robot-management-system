@@ -178,6 +178,39 @@ simulationRoutes.post('/scenes/generate', async (req: Request, res: Response) =>
 });
 
 // ============================================================================
+// POST /api/simulation/scenes/isaac — register a twin's Isaac Sim stage (USD)
+// that lives on a GPU node or in an object store; nothing is uploaded.
+// ============================================================================
+
+/** Where a USD stage may live: a storage node, an object store, or a path on the sim host. */
+const USD_URI = /^(dgx|s3|file):\/\/\S+\.usd[acz]?$/i;
+
+simulationRoutes.post('/scenes/isaac', async (req: Request, res: Response) => {
+  try {
+    const { twinId, usdUri, name, description, embodimentTag } = req.body ?? {};
+    if (!twinId || typeof twinId !== 'string') {
+      return res.status(400).json({ error: 'twinId is required' });
+    }
+    if (typeof usdUri !== 'string' || usdUri.length > 1024 || !USD_URI.test(usdUri)) {
+      return res.status(400).json({ error: 'usdUri must be a dgx://, s3:// or file:// URI of a .usd, .usda, .usdc or .usdz stage' });
+    }
+    for (const [key, value, max] of [['name', name, 200], ['description', description, 2000], ['embodimentTag', embodimentTag, 100]] as const) {
+      if (value !== undefined && value !== null && (typeof value !== 'string' || value.length > max)) {
+        return res.status(400).json({ error: `${key} must be a string of at most ${max} characters` });
+      }
+    }
+    const scene = await simulationService.registerIsaacSceneForTwin(twinId, { usdUri, name, description, embodimentTag });
+    res.status(201).json({ scene });
+  } catch (error) {
+    console.error('[SimulationRoutes] Error registering Isaac scene:', error);
+    if (error instanceof Error && /^Unknown twin/.test(error.message)) {
+      return res.status(404).json({ error: error.message });
+    }
+    sendFailure(res, error, 'Failed to register Isaac scene', 500);
+  }
+});
+
+// ============================================================================
 // GET /api/simulation/comparison/:modelId — Sim-to-real comparison
 // ============================================================================
 
