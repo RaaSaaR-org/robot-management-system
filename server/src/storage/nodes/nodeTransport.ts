@@ -501,8 +501,13 @@ export class NodeTransport {
     let stderr = '';
     let done = false;
     let reason: Error | null = null;
+    // Set once this side ends the stream. ssh answers SIGTERM with exit 255 —
+    // the code it also uses for "could not connect" — so an exit after our own
+    // kill says nothing about the node and must not open its breaker.
+    let killed = false;
     const kill = () => {
       if (child.exitCode !== null || child.signalCode !== null) return;
+      killed = true;
       child.kill('SIGTERM');
       setTimeout(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); }, 2000).unref();
     };
@@ -553,7 +558,8 @@ export class NodeTransport {
       } else if (code === 0) {
         this.recordOk(rt);
         finish(null);
-      } else if (signal) {
+      } else if (signal || killed) {
+        // A reader that left (a player seeking, a closed tab): not a failure of the node.
         finish(abortError());
       } else {
         finish(this.failure(node, rt, code, stderr));
