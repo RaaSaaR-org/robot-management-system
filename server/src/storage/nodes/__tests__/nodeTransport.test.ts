@@ -352,6 +352,29 @@ class FakeExit implements HelperLauncher {
   }
 }
 
+/** A launcher whose process streams until it is killed, then exits 255 like ssh does on SIGTERM. */
+class FakeSshStream implements HelperLauncher {
+  launches = 0;
+  launch(): ChildProcess {
+    this.launches += 1;
+    const child = new EventEmitter() as ChildProcess & EventEmitter;
+    const stdout = new PassThrough();
+    Object.assign(child, {
+      stdin: new PassThrough(), stdout, stderr: new PassThrough(), exitCode: null, signalCode: null,
+      kill: () => {
+        setImmediate(() => {
+          Object.assign(child, { exitCode: 255 });
+          stdout.end();
+          child.emit('close', 255, null);
+        });
+        return true;
+      },
+    });
+    stdout.write(Buffer.alloc(1024, 1));
+    return child;
+  }
+}
+
 describe('failures', () => {
   it('treats ssh exit 255 as an unreachable node and stops asking for a while', async () => {
     const launcher = new FakeExit(255, 'ssh: connect to host gpu-node-2 port 22: No route to host\n');
@@ -366,6 +389,21 @@ describe('failures', () => {
     expect(launcher.launches).toBe(1); // answered by the breaker, no second ssh
     await t.call(node, { op: 'probe' }, { force: true }).catch(() => undefined);
     expect(launcher.launches).toBe(2); // the probe still goes through
+  });
+
+  it('does not take a stream its reader left for an unreachable node (ssh exits 255 on SIGTERM)', async () => {
+    const launcher = new FakeSshStream();
+    const t = new NodeTransport(launcher);
+    const body = await t.stream(node, { op: 'read', root, rel: 'lab/lerobot/door_v3/meta/info.json' });
+    body.once('error', () => undefined);
+    body.destroy(); // the player seeked away or the tab closed
+    for (let i = 0; i < 50 && t.readSlots(node).inUse > 0; i += 1) await new Promise((r) => setTimeout(r, 10));
+    expect(t.readSlots(node).inUse).toBe(0);
+    expect(t.link(node).state).not.toBe('unreachable');
+    const next = await t.stream(node, { op: 'read', root, rel: 'lab/lerobot/door_v3/meta/info.json' });
+    next.once('error', () => undefined);
+    next.destroy();
+    expect(launcher.launches).toBe(2); // the next request went to the node, not to an open breaker
   });
 
   it('says so when the node has no python', async () => {
