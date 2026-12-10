@@ -22,6 +22,7 @@ const { mockSimulationService, mockSimToRealValidationService, mockModelVersionR
       getFramesDir: vi.fn(),
       getEnvironmentPreview: vi.fn(),
       generateSceneFromTwin: vi.fn(),
+      registerIsaacSceneForTwin: vi.fn(),
       getExecutionBackend: vi.fn(() => 'mock'),
       withBackendMode: vi.fn((job: Record<string, unknown>) => ({ ...job, backendMode: 'mock' })),
     },
@@ -469,6 +470,50 @@ describe('Simulation Routes', () => {
       expect(response.status).toBe(500);
       expect(response.body.error).toBe('Failed to generate scene');
       expect(response.body.error).not.toContain('boom');
+    });
+  });
+
+  // --------------------------------------------------------------------------
+  // POST /api/simulation/scenes/isaac
+  // --------------------------------------------------------------------------
+
+  describe('POST /api/simulation/scenes/isaac', () => {
+    const USD = 'dgx://gpu-node-1/datasets/lab/scene/scene.usda';
+
+    it('registers the stage for the twin', async () => {
+      mockSimulationService.registerIsaacSceneForTwin.mockResolvedValue({ id: 'scene-2', twinId: 'twin-1', backend: 'isaac', usdKey: USD });
+
+      const response = await request(app)
+        .post('/api/simulation/scenes/isaac')
+        .send({ twinId: 'twin-1', usdUri: USD, name: 'Lab (Isaac)' });
+
+      expect(response.status).toBe(201);
+      expect(response.body.scene.backend).toBe('isaac');
+      expect(mockSimulationService.registerIsaacSceneForTwin).toHaveBeenCalledWith('twin-1', {
+        usdUri: USD, name: 'Lab (Isaac)', description: undefined, embodimentTag: undefined,
+      });
+    });
+
+    it.each([
+      [{ usdUri: USD }, 'twinId is required'],
+      [{ twinId: 'twin-1', usdUri: '/abs/scene.usda' }, /usdUri must be/],
+      [{ twinId: 'twin-1', usdUri: 'https://example.com/scene.usda' }, /usdUri must be/],
+      [{ twinId: 'twin-1', usdUri: 'dgx://gpu-node-1/datasets/scene.glb' }, /usdUri must be/],
+      [{ twinId: 'twin-1', usdUri: USD, name: 42 }, /name must be a string/],
+    ])('refuses %j', async (body, error) => {
+      const response = await request(app).post('/api/simulation/scenes/isaac').send(body);
+
+      expect(response.status).toBe(400);
+      expect(response.body.error).toMatch(error);
+      expect(mockSimulationService.registerIsaacSceneForTwin).not.toHaveBeenCalled();
+    });
+
+    it('returns 404 when the twin is unknown', async () => {
+      mockSimulationService.registerIsaacSceneForTwin.mockRejectedValue(new Error('Unknown twin: twin-x'));
+
+      const response = await request(app).post('/api/simulation/scenes/isaac').send({ twinId: 'twin-x', usdUri: USD });
+
+      expect(response.status).toBe(404);
     });
   });
 

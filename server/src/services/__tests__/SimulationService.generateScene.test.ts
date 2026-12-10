@@ -166,3 +166,43 @@ describe('SimulationService.generateSceneFromTwin', () => {
     await expect(service.generateSceneFromTwin('twin-1')).rejects.toThrow();
   });
 });
+
+describe('SimulationService.registerIsaacSceneForTwin', () => {
+  const USD = 'dgx://gpu-node-1/datasets/lab/scene/scene.usda';
+  let service: SimulationService;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    repoMocks.simSceneRepository.upsertForTwin.mockImplementation(async (i: { twinId: string }) => ({ id: 'scene-2', ...i }));
+    repoMocks.digitalTwinRepository.update.mockResolvedValue(TWIN_READY);
+    service = SimulationService.getInstance();
+  });
+
+  it('records the stage on the twin and registers an isaac scene with its bounds, building nothing', async () => {
+    repoMocks.digitalTwinRepository.findById.mockResolvedValue(TWIN_READY);
+
+    const scene = await service.registerIsaacSceneForTwin('twin-1', { usdUri: USD });
+
+    expect(spawnMock).not.toHaveBeenCalled();
+    expect(storageMock.uploadTwinArtifact).not.toHaveBeenCalled();
+    expect(repoMocks.digitalTwinRepository.update).toHaveBeenCalledWith('twin-1', { simSceneKey: USD, simSceneBackend: 'isaac' });
+    expect(repoMocks.simSceneRepository.upsertForTwin).toHaveBeenCalledWith(expect.objectContaining({
+      twinId: 'twin-1',
+      name: 'Lab (Isaac Sim)',
+      backend: 'isaac',
+      usdKey: USD,
+      mjcfKey: null,
+      embodimentTag: 'g1_dex3',
+      bounds: { minX: 0, minY: 0, minZ: 0, maxX: 4, maxY: 3, maxZ: 2.5 },
+    }));
+    expect((scene as { backend: string }).backend).toBe('isaac');
+  });
+
+  it('throws for an unknown twin and changes nothing', async () => {
+    repoMocks.digitalTwinRepository.findById.mockResolvedValue(null);
+
+    await expect(service.registerIsaacSceneForTwin('twin-x', { usdUri: USD })).rejects.toThrow('Unknown twin: twin-x');
+    expect(repoMocks.digitalTwinRepository.update).not.toHaveBeenCalled();
+    expect(repoMocks.simSceneRepository.upsertForTwin).not.toHaveBeenCalled();
+  });
+});

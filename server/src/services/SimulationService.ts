@@ -1263,6 +1263,44 @@ export class SimulationService extends EventEmitter {
    * twin, and (up)registers the SimScene. Works even for twins built without
    * `ENABLE_SIM_SCENE` in the twin-builder. (TASK-171 fidelity follow-up.)
    */
+  /**
+   * Register an Isaac Sim scene for a twin. The USD stage is not built or
+   * stored here: it lives where Isaac runs (a GPU node or an object store),
+   * and the URI says where. The twin then reports a sim scene with backend
+   * `isaac`, and the scene appears in the registry like a generated MuJoCo
+   * one. A twin holds one scene, so this replaces a MuJoCo scene it had.
+   */
+  async registerIsaacSceneForTwin(
+    twinId: string,
+    input: { usdUri: string; name?: string; description?: string | null; embodimentTag?: string },
+  ): Promise<SimSceneRecord> {
+    if (!twinId) {
+      throw new Error('twinId is required');
+    }
+    const twin = await digitalTwinRepository.findById(twinId);
+    if (!twin) {
+      throw new Error(`Unknown twin: ${twinId}`);
+    }
+    await digitalTwinRepository.update(twinId, {
+      simSceneKey: input.usdUri,
+      simSceneBackend: 'isaac',
+    });
+    return simSceneRepository.upsertForTwin({
+      twinId,
+      name: input.name?.trim() || `${twin.name} (Isaac Sim)`,
+      description: input.description ?? 'Isaac Sim stage of this twin, run on the GPU node that holds it',
+      embodimentTag: input.embodimentTag?.trim() || 'g1_dex3',
+      backend: 'isaac',
+      mjcfKey: null,
+      usdKey: input.usdUri,
+      bounds: {
+        minX: twin.minX, minY: twin.minY, minZ: twin.minZ,
+        maxX: twin.maxX, maxY: twin.maxY, maxZ: twin.maxZ,
+      },
+      status: 'ready',
+    });
+  }
+
   async generateSceneFromTwin(twinId: string): Promise<SimSceneRecord> {
     if (!twinId) {
       throw new Error('twinId is required');
